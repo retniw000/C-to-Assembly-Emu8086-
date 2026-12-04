@@ -74,6 +74,8 @@ export class Generator {
   private funcs = new Map<string, FuncInfo>();
   private fn: FuncCtx | null = null;
   private libProcs = new Set<LibProc>();
+  /** Mistakes that were corrected while generating (auto-correct). */
+  fixes: { line: number; message: string }[] = [];
   // register mode
   private regOf = new Map<string, string>(); // C name -> register
   private needsZero: string[] = []; // registers read before they are first written
@@ -88,6 +90,7 @@ export class Generator {
     private program: Program,
     private lib = false,
     private regs = false,
+    private autofix = false,
   ) {}
 
   generate(): Parts {
@@ -630,6 +633,18 @@ export class Generator {
       // register targets: mov cx, 0008H / add cx, si instead of going through AX
       const reg = this.regTarget(e.target);
       const s = reg ? this.simple(e.value) : null;
+      // x = x + y / x = x - y on a register: add cx, y
+      const v = e.value;
+      if (
+        reg && e.op === '=' && v.kind === 'binary' && (v.op === '+' || v.op === '-') &&
+        v.left.kind === 'var' && e.target.kind === 'var' && v.left.name === e.target.name
+      ) {
+        const y = this.simple(v.right);
+        if (y !== null) {
+          this.emit(`${v.op === '+' ? 'add' : 'sub'} ${reg}, ${y}`);
+          return;
+        }
+      }
       if (reg && s !== null && (e.op === '=' || e.op === '+=' || e.op === '-=')) {
         if (e.op === '=' && s !== reg) this.emit(`mov ${reg}, ${s}`);
         if (e.op === '+=') this.emit(`add ${reg}, ${s}`);
@@ -931,11 +946,16 @@ export class Generator {
       const a = args[i];
       if (sp.kind !== 'spec') return;
       if (sp.spec === 's' || sp.spec === 'line') return this.genReadStr(a, sp.spec === 's', e.line);
-      if (!(a.kind === 'unary' && a.op === '&')) {
+      let target: Expr;
+      if (a.kind === 'unary' && a.op === '&') target = a.arg;
+      else if (this.autofix && (a.kind === 'var' || a.kind === 'index')) {
+        // forgot the &: read into the variable anyway
+        target = a;
+        this.fixes.push({ line: e.line, message: `added missing & before ${a.name}` });
+      } else {
         const shown = a.kind === 'var' || a.kind === 'index' ? (a.kind === 'var' ? a.name : `${a.name}[...]`) : 'the variable';
         fail(e.line, `scanf needs '&' before ${shown}, e.g. &${a.kind === 'var' ? a.name : 'x'}`);
       }
-      const target = a.arg;
       const reg = this.regTarget(target);
       const outer = this.destReg;
       this.destReg = reg;
@@ -1182,7 +1202,8 @@ function writesFirst(st: Stmt, name: string): boolean {
     const others = new Set<string>();
     let found = false;
     for (const a of e.args.slice(1)) {
-      if (a.kind === 'unary' && a.op === '&' && a.arg.kind === 'var' && a.arg.name === name) found = true;
+      const v = a.kind === 'unary' && a.op === '&' ? a.arg : a; // also scanf("%d", x) (auto-correct adds &)
+      if (v.kind === 'var' && v.name === name) found = true;
       else exprNames(a, others);
     }
     return found && !others.has(name);
