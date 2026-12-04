@@ -109,8 +109,8 @@ Two small differences with the library: `scanf("%d")` ends at Enter only (not at
 | Control | `if` / `else if` / `else`, `while`, `do … while`, `for`, `break`, `continue`, `return` |
 | Functions | your own `int` / `char` / `void` functions, parameters, local variables, recursion |
 | Output | `printf` with `%d %c %s %%` and `\n`, `putchar`, `puts` |
-| Input | `scanf` with `%d %c %s`, full lines with spaces: `gets(s)`, `fgets(s, n, stdin)`, `scanf("%[^\n]", s)` |
-| Other | `#include` lines and comments are ignored; `int main() { ... }` also works |
+| Input | `scanf` with `%d %c %s`, full lines with spaces: `gets(s)`, `fgets(s, n, stdin)`, `scanf("%[^\n]", s)`, `getchar()`, `getch()` / `getche()` (conio.h) |
+| Whole programs | paste them as they are: `#include` lines and comments are ignored, `int main()` / `int main(void) { ... }` is unwrapped, and `return 0;` at the end adds nothing |
 
 Not supported (you get a clear error instead of wrong code): pointers, `struct`, `float`/`double`, `switch`, 2-D arrays, arrays inside functions.
 

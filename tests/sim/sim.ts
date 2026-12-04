@@ -561,10 +561,10 @@ export function runAsm(
         if (n === 0x20) { halted = true; break; }
         if (n !== 0x21) throw new Error(`line ${ins.line}: unsupported interrupt ${args[0]}`);
         const ah = getReg8('ah');
-        if (ah === 0x01) {
+        if (ah === 0x01 || ah === 0x07) {
           if (inPos >= input.length) throw new Error('input exhausted');
           const ch = input[inPos++];
-          output += ch;
+          if (ah === 0x01) output += ch; // 07h: no echo
           setReg8('al', ch.charCodeAt(0));
         } else if (ah === 0x02) {
           output += String.fromCharCode(getReg8('dl'));
