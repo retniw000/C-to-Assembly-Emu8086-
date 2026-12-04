@@ -155,8 +155,9 @@ export function fixError(e: CompileError, toks: Token[], fixes: Fix[]): Token[] 
   // the last token at that spot (an added token can share it)
   let at = -1;
   toks.forEach((t, i) => {
-    if (t.line === e.line && t.col === e.col) at = i;
+    if (t.line === e.line && t.col === e.col && t.kind !== 'eof') at = i;
   });
+  if (at < 0) at = toks.findIndex((t) => t.line === e.line && t.col === e.col);
 
   // missing ';' is reported at the token before the gap
   if (msg === "expected ';'" && at >= 0) {
