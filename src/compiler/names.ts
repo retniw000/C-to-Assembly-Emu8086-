@@ -13,7 +13,7 @@ db dw dd dq dt dup offset ptr byte word dword qword far near short org proc endp
 assume model stack data code name title page length size type seg high low mod eq ne lt gt le ge
 equ macro endm local public extrn extern include this label even align comment record width mask
 struc endif if else ifdef ifndef exitm purge rept irp irpc at common group small tiny medium large
-huge compact flat c pascal basic fortran syscall stdcall
+huge compact flat
 main start prog_end print_num read_num read_char print_str read_str
 `;
 
