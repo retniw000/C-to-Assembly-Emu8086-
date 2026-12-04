@@ -164,6 +164,8 @@ export function runAsm(
 
   // ---------- machine state ----------
   const regs = new Uint16Array(8);
+  // registers start with leftovers, so code that reads a register before setting it is caught
+  regs[0] = 0x5a5a; regs[1] = 0x1234; regs[2] = 0x4321; regs[3] = 0x7777; regs[6] = 0x0bad; regs[7] = 0x0bee;
   regs[4] = 0xfffe; // sp
   const initialSp = regs[4];
   let ZF = false, SF = false, CF = false, OF = false;

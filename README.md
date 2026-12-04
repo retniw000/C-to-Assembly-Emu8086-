@@ -11,7 +11,7 @@ It's a single portable `.exe`: no installer, no internet, nothing to set up.
 2. Type C on the left. You don't need `main()`: plain statements are fine.
 3. The assembly appears on the right as you type.
 4. Pick the template your class uses: **COM** (`org 100h`) or **EXE** (`.model small`).
-5. Leave **emu8086.inc** ticked for short output, or untick it if your class doesn't allow the library (see below).
+5. Leave **emu8086.inc** and **registers** ticked for the shortest output, or untick them (see below).
 6. Click **Copy** or **Save .asm**, then open it in emu8086 and run.
 
 If a line can't be converted, the bar at the bottom says which line and why. Click the message to jump to that line.
@@ -54,6 +54,38 @@ define_print_num_uns
 
 end
 ```
+
+## Registers
+
+With **registers** ticked (the default), variables are kept in CX, DX, SI and DI instead of memory, and numbers
+are written like `0008H`, so the code reads like hand-written assembly:
+
+```c
+int c = 8 / 4;
+int d = 8 * 4;
+```
+
+```asm
+org 100h
+
+    mov ax, 0008H
+    mov bx, 0004H
+    cwd
+    idiv bx
+    mov cx, ax
+    mov ax, 0008H
+    mov bx, 0004H
+    mul bx
+    mov dx, ax
+    ret
+```
+
+`cwd` sets DX before the division: `div`/`idiv` divide DX:AX, so leftover DX would give a wrong answer or a
+divide error. When an instruction or call would overwrite a register that still holds a variable (DX during a
+division, CX for `scan_num`), it is saved with `push`/`pop` around it.
+
+Variables after the fourth, arrays, and variables used inside your own functions stay in memory.
+Untick **registers** to keep every variable in memory (`dw` / `db`).
 
 ## emu8086.inc or self-contained
 

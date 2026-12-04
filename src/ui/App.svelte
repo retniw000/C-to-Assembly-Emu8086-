@@ -29,6 +29,8 @@ printf("Sum: %d\\n", sum);
   let template = $state<Template>(load('c2emu.template', 'com') === 'exe' ? 'exe' : 'com');
   // emu8086.inc for input/output: much shorter output (on unless turned off)
   let lib = $state(load('c2emu.lib', '1') === '1');
+  // variables in CX, DX, SI, DI instead of memory (on unless turned off)
+  let regs = $state(load('c2emu.regs', '1') === '1');
   let asm = $state('');
   let error = $state<{ line: number; message: string } | null>(null);
   let notice = $state('');
@@ -40,7 +42,7 @@ printf("Sum: %d\\n", sum);
 
   function convert() {
     clearTimeout(timer);
-    const res = compile(source, { template, lib });
+    const res = compile(source, { template, lib, regs });
     if (res.ok) {
       asm = res.asm;
       error = null;
@@ -75,6 +77,12 @@ printf("Sum: %d\\n", sum);
   function toggleLib() {
     lib = !lib;
     store('c2emu.lib', lib ? '1' : '0');
+    convert();
+  }
+
+  function toggleRegs() {
+    regs = !regs;
+    store('c2emu.regs', regs ? '1' : '0');
     convert();
   }
 
@@ -168,6 +176,19 @@ printf("Sum: %d\\n", sum);
         : 'Self-contained: input/output written out with int 21h. Click for the short emu8086.inc version.'}
     >
       <span class="box" aria-hidden="true">{lib ? '✓' : ''}</span> emu8086.inc
+    </button>
+
+    <button
+      class="lib"
+      class:on={regs}
+      role="switch"
+      aria-checked={regs}
+      onclick={toggleRegs}
+      title={regs
+        ? 'Variables are kept in CX, DX, SI, DI (more than 4, arrays, and ones used inside functions stay in memory). Click to keep all variables in memory.'
+        : 'Variables are kept in memory (dw/db). Click to keep them in registers for shorter code.'}
+    >
+      <span class="box" aria-hidden="true">{regs ? '✓' : ''}</span> registers
     </button>
 
     <div class="actions">
