@@ -45,9 +45,19 @@ jobs:
           name: C2Emu
           path: C2Emu.exe
 
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: echo "tag=v$((Get-Content package.json | ConvertFrom-Json).version)" >> $env:GITHUB_OUTPUT
+
+      # every push to main publishes (or refreshes) the release for the current version
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: C2Emu ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || steps.version.outputs.tag }}
           files: C2Emu.exe
           generate_release_notes: true
+          make_latest: true
