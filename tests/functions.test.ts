@@ -68,6 +68,13 @@ printf("%d", total);`;
     expect(asm).toContain('sum_v');
   });
 
+  test('common short names like c, i, n stay as they are', () => {
+    const asm = asmOf("char c = 'x'; int i = 1, n = 2; printf(\"%c%d%d\", c, i, n);", t);
+    expect(asm).toMatch(/^c\s+db 'x'$/m);
+    expect(asm).toMatch(/^i\s+dw 1$/m);
+    expect(run("char c = 'x'; printf(\"%c\", c);", '', t)).toBe('x');
+  });
+
   test('function named like an assembler word', () => {
     expect(run('int add(int a, int b) { return a + b; }\nprintf("%d", add(2, 3));', '', t)).toBe('5');
   });
