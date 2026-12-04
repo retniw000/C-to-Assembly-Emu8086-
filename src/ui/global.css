@@ -1,0 +1,51 @@
+/* Palette taken from the ceramic Intel C8086 package: violet-grey body, gold lid and pins. */
+:root {
+  --ceramic: #29252f;
+  --ceramic-raised: #322d3a;
+  --ceramic-edge: #453e50;
+  --gold: #d4a94a;
+  --gold-deep: #8f6f2a;
+  --silk: #ebe6f1;
+  --silk-dim: #9c94ab;
+  --fault: #ef7a6f;
+
+  --font-ui: 'IBM Plex Sans Condensed', system-ui, sans-serif;
+  --font-code: 'IBM Plex Mono', ui-monospace, monospace;
+
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--ceramic);
+  color: var(--silk);
+  font: 400 15px/1.4 var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
