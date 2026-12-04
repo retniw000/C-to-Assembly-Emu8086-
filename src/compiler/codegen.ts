@@ -5,9 +5,22 @@ import { HELPER_ORDER, helperText, type Helper } from './runtime';
 import type { Parts } from './templates';
 
 interface GlobalVar {
-  asm: string;
+  asm: string; // symbol, or [bp+n]/[bp-n] for locals
   type: CType;
   size?: number; // set for arrays
+  local?: boolean; // params and locals live in the stack frame as words
+}
+
+interface FuncInfo {
+  decl: FuncDecl;
+  asm: string;
+}
+
+interface FuncCtx {
+  info: FuncInfo;
+  vars: Map<string, GlobalVar>;
+  retLabel: string;
+  usesRet: boolean;
 }
 
 const BUILTINS = new Set(['printf', 'scanf', 'putchar', 'getchar', 'puts', 'gets', 'fgets']);
@@ -54,17 +67,109 @@ export class Generator {
   private labelCount = 0;
   private usesProgEnd = false;
   private loops: { brk: string; cont: string; usedBrk: boolean; usedCont: boolean }[] = [];
+  private funcs = new Map<string, FuncInfo>();
+  private fn: FuncCtx | null = null;
 
   constructor(private program: Program) {}
 
   generate(): Parts {
+    for (const f of this.program.functions) {
+      if (BUILTINS.has(f.name)) fail(f.line, `'${f.name}' is a built-in function and cannot be redefined`);
+      this.funcs.set(f.name, { decl: f, asm: this.names.resolve(f.name) });
+    }
     for (const st of this.program.body) this.genStmt(st, true);
+    const mainCode = this.code;
+    const userProcs = [...this.funcs.values()].map((f) => this.genFunction(f));
     return {
       data: this.formatData(),
-      code: this.code,
-      procs: HELPER_ORDER.filter((h) => this.helpers.has(h)).map(helperText),
+      code: mainCode,
+      procs: [...userProcs, ...HELPER_ORDER.filter((h) => this.helpers.has(h)).map(helperText)],
       usesProgEnd: this.usesProgEnd,
     };
+  }
+
+  // ---------- user functions ----------
+  private genFunction(info: FuncInfo): string {
+    const f = info.decl;
+    const vars = new Map<string, GlobalVar>();
+    f.params.forEach((p, i) => {
+      if (vars.has(p.name)) fail(f.line, `parameter '${p.name}' appears twice`);
+      vars.set(p.name, { asm: `[bp+${4 + 2 * i}]`, type: p.type, local: true });
+    });
+    // every local gets its own word in the frame
+    let slots = 0;
+    const walk = (st: Stmt | undefined) => {
+      if (!st) return;
+      switch (st.kind) {
+        case 'decl': {
+          if (st.size !== undefined)
+            fail(st.line, 'arrays inside functions are not supported (declare them at the top)');
+          const known = vars.get(st.name);
+          if (known && !known.asm.startsWith('[bp-'))
+            fail(st.line, `'${st.name}' is already a parameter of ${f.name}`);
+          if (known && known.type !== st.type) fail(st.line, `'${st.name}' is already declared as ${known.type}`);
+          if (!known) vars.set(st.name, { asm: `[bp-${2 * ++slots}]`, type: st.type, local: true });
+          return;
+        }
+        case 'block':
+          return st.body.forEach(walk);
+        case 'if':
+          walk(st.then);
+          return walk(st.else);
+        case 'while':
+        case 'doWhile':
+          return walk(st.body);
+        case 'for':
+          walk(st.init);
+          return walk(st.body);
+      }
+    };
+    f.body.forEach(walk);
+
+    this.code = [];
+    this.fn = { info, vars, retLabel: `${info.asm}_ret`, usesRet: false };
+    f.body.forEach((st, i) => {
+      const lastReturn = i === f.body.length - 1 && st.kind === 'return';
+      if (lastReturn) this.genFuncReturn(st, false);
+      else this.genStmt(st);
+    });
+    const ctx = this.fn;
+    this.fn = null;
+
+    const out = [`${info.asm} proc`, '    push bp', '    mov bp, sp'];
+    if (slots) out.push(`    sub sp, ${2 * slots}`);
+    out.push(...this.code);
+    if (ctx.usesRet) out.push(`${ctx.retLabel}:`);
+    if (slots) out.push('    mov sp, bp');
+    out.push('    pop bp', '    ret', `${info.asm} endp`);
+    return out.join('\n');
+  }
+
+  private genFuncReturn(st: Extract<Stmt, { kind: 'return' }>, jump: boolean) {
+    const ctx = this.fn!;
+    const f = ctx.info.decl;
+    if (st.value) {
+      if (f.returnType === 'void') fail(st.line, `${f.name} is void, so it cannot return a value`);
+      this.genExpr(st.value);
+    }
+    if (jump) {
+      ctx.usesRet = true;
+      this.emit(`jmp ${ctx.retLabel}`);
+    }
+  }
+
+  private genUserCall(e: Extract<Expr, { kind: 'call' }>, wantValue: boolean) {
+    const info = this.funcs.get(e.name);
+    if (!info) fail(e.line, `function '${e.name}' is not defined`);
+    const f = info.decl;
+    if (wantValue && f.returnType === 'void') fail(e.line, `${e.name} does not return a value`);
+    this.argCount(e, f.params.length);
+    for (let i = e.args.length - 1; i >= 0; i--) {
+      this.genExpr(e.args[i]);
+      this.emit('push ax');
+    }
+    this.emit(`call ${info.asm}`);
+    if (e.args.length) this.emit(`add sp, ${2 * e.args.length}`);
   }
 
   // ---------- emit helpers ----------
@@ -101,6 +206,11 @@ export class Generator {
 
   // ---------- variables ----------
   private declareGlobal(st: Extract<Stmt, { kind: 'decl' }>, topLevel: boolean) {
+    if (this.fn) {
+      // the slot was assigned in genFunction
+      if (st.init) this.genAssignTo({ kind: 'var', name: st.name, line: st.line }, st.init);
+      return;
+    }
     const existing = this.globals.get(st.name);
     if (existing) {
       if (existing.type !== st.type || existing.size !== undefined || st.size !== undefined)
@@ -145,8 +255,12 @@ export class Generator {
     return items.join(', ');
   }
 
+  private findVar(name: string): GlobalVar | undefined {
+    return this.fn?.vars.get(name) ?? this.globals.get(name);
+  }
+
   private lookup(name: string, line: number): GlobalVar {
-    const g = this.globals.get(name);
+    const g = this.findVar(name);
     if (!g) fail(line, `variable '${name}' is not declared`);
     return g;
   }
@@ -188,7 +302,10 @@ export class Generator {
     if (target.kind === 'var') {
       const g = this.lookup(target.name, target.line);
       if (g.size !== undefined) fail(target.line, `'${target.name}' is an array; use ${target.name}[i]`);
-      this.emit(g.type === 'int' ? `mov ${g.asm}, ax` : `mov ${g.asm}, al`);
+      if (g.local) {
+        if (g.type === 'char') this.emit('cbw');
+        this.emit(`mov ${g.asm}, ax`);
+      } else this.emit(g.type === 'int' ? `mov ${g.asm}, ax` : `mov ${g.asm}, al`);
       return;
     }
     if (target.kind === 'index') {
@@ -208,8 +325,8 @@ export class Generator {
     if (e.kind === 'num') return String(e.value);
     if (e.kind === 'char') return charLit(e.value);
     if (e.kind === 'var') {
-      const g = this.globals.get(e.name);
-      if (g && g.type === 'int' && g.size === undefined) return g.asm;
+      const g = this.findVar(e.name);
+      if (g && (g.type === 'int' || g.local) && g.size === undefined) return g.asm;
     }
     return null;
   }
@@ -295,6 +412,7 @@ export class Generator {
   }
 
   private genReturn(st: Extract<Stmt, { kind: 'return' }>) {
+    if (this.fn) return this.genFuncReturn(st, true);
     if (st.value && st.value.kind !== 'num' && st.value.kind !== 'char') this.genExprStmt(st.value);
     this.usesProgEnd = true;
     this.emit('jmp prog_end');
@@ -390,7 +508,7 @@ export class Generator {
       case 'var': {
         const g = this.lookup(e.name, e.line);
         if (g.size !== undefined) fail(e.line, `'${e.name}' is an array; use ${e.name}[i]`);
-        if (g.type === 'int') this.emit(`mov ax, ${g.asm}`);
+        if (g.type === 'int' || g.local) this.emit(`mov ax, ${g.asm}`);
         else {
           this.emit(`mov al, ${g.asm}`);
           this.emit('cbw');
@@ -498,8 +616,8 @@ export class Generator {
     } else if (t.kind === 'var') {
       const g = this.lookup(t.name, e.line);
       if (g.size !== undefined) fail(e.line, `'${t.name}' is an array; use ${t.name}[i]${e.op}`);
-      mem = g.asm;
-      type = g.type;
+      mem = g.local ? `word ptr ${g.asm}` : g.asm;
+      type = g.local ? 'int' : g.type;
     } else fail(e.line, `'${e.op}' needs a variable`);
     const load = () => {
       if (type === 'int') this.emit(`mov ax, ${mem}`);
@@ -544,7 +662,7 @@ export class Generator {
         }
       }
     }
-    fail(e.line, `function '${e.name}' is not defined`);
+    this.genUserCall(e, wantValue);
   }
 
   private argCount(e: Extract<Expr, { kind: 'call' }>, n: number) {
@@ -553,7 +671,7 @@ export class Generator {
 
   private charArray(arg: Expr, line: number): GlobalVar {
     const name = arg.kind === 'var' ? arg.name : arg.kind === 'unary' && arg.op === '&' && arg.arg.kind === 'var' ? arg.arg.name : null;
-    const g = name ? this.globals.get(name) : undefined;
+    const g = name ? this.findVar(name) : undefined;
     if (!g || g.size === undefined || g.type !== 'char') fail(line, '%s needs a char array, e.g. char name[20]');
     return g;
   }
