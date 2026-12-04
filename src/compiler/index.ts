@@ -11,10 +11,16 @@ export type CompileResult =
   | { ok: true; asm: string }
   | { ok: false; error: { line: number; col: number; message: string } };
 
-export function compile(source: string, opts: { template: Template }): CompileResult {
+export interface CompileOptions {
+  template: Template;
+  /** Use emu8086.inc for input/output (much shorter output). Default false. */
+  lib?: boolean;
+}
+
+export function compile(source: string, opts: CompileOptions): CompileResult {
   try {
     const program = parse(tokenize(source));
-    const parts = new Generator(program).generate();
+    const parts = new Generator(program, opts.lib ?? false).generate();
     const asm = fixLongJumps(wrap(parts, opts.template).split('\n')).join('\n');
     return { ok: true, asm };
   } catch (e) {

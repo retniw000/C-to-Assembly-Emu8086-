@@ -31,11 +31,13 @@ const REG8: Record<string, [number, number]> = {
 const SEGREGS = ['cs', 'ds', 'es', 'ss'];
 
 function stripComment(line: string): string {
-  let inQ = false;
+  let quote = '';
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
-    if (c === "'" || c === '"') inQ = !inQ;
-    else if (c === ';' && !inQ) return line.slice(0, i);
+    if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === ';') return line.slice(0, i);
   }
   return line;
 }
@@ -43,10 +45,13 @@ function stripComment(line: string): string {
 function splitArgs(s: string): string[] {
   const out: string[] = [];
   let cur = '';
-  let inQ = false;
+  let quote = '';
   let depth = 0;
   for (const c of s) {
-    if (c === "'" || c === '"') inQ = !inQ;
+    if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === "'" || c === '"') quote = c;
+    const inQ = quote !== '' || c === "'" || c === '"';
     if (!inQ && (c === '[' || c === '(')) depth++;
     if (!inQ && (c === ']' || c === ')')) depth--;
     if (c === ',' && !inQ && depth === 0) {
@@ -102,6 +107,8 @@ export function runAsm(
       return;
     }
     if (first.startsWith('.') || first === 'assume' || first === 'name') return;
+    // emu8086.inc: the include and its DEFINE_ lines are modelled by libCall / macros below
+    if (first === 'include' || first.startsWith('define_')) return;
     if (first === 'end') {
       const parts = line.split(/\s+/);
       if (parts[1]) entryName = parts[1].toLowerCase();
@@ -336,6 +343,54 @@ export function runAsm(
     js: () => SF, jns: () => !SF,
   };
 
+  const readKey = () => {
+    if (inPos >= input.length) throw new Error('input exhausted');
+    return input[inPos++];
+  };
+
+  /** emu8086.inc procedures (behaviour as documented: Enter ends input and is not echoed). */
+  function libCall(name: string, ins: Instr): boolean {
+    switch (name) {
+      case 'scan_num': {
+        let v = 0;
+        let neg = false;
+        for (let ch = readKey(); ch !== '\r'; ch = readKey()) {
+          if (ch === '-' && v === 0 && !neg) neg = true;
+          else if (ch >= '0' && ch <= '9') v = v * 10 + (ch.charCodeAt(0) - 48);
+          else continue;
+          output += ch;
+        }
+        regs[1] = (neg ? -v : v) & 0xffff;
+        return true;
+      }
+      case 'print_num':
+        output += String(signed(regs[0], 2));
+        return true;
+      case 'print_num_uns':
+        output += String(regs[0]);
+        return true;
+      case 'print_string': {
+        for (let a = regs[6]; mem[a] !== 0; a = (a + 1) & 0xffff) output += String.fromCharCode(mem[a]);
+        return true;
+      }
+      case 'get_string': {
+        let di = regs[7];
+        const start = di;
+        const size = regs[2];
+        if (size <= 1) return true;
+        for (let ch = readKey(); ch !== '\r'; ch = readKey()) {
+          if (di - start >= size - 1) continue;
+          mem[di++] = ch.charCodeAt(0);
+          output += ch;
+        }
+        mem[di] = 0;
+        return true;
+      }
+    }
+    void ins;
+    return false;
+  }
+
   // ---------- pass 2: execute ----------
   let steps = 0;
   let halted = false;
@@ -477,7 +532,22 @@ export function runAsm(
         if (regs[1] !== 0) jump(args[0], ins);
         break;
       }
-      case 'call': push(ip); jump(args[0], ins); break;
+      case 'call':
+        if (!labels.has(args[0].toLowerCase()) && libCall(args[0].toLowerCase(), ins)) break;
+        push(ip);
+        jump(args[0], ins);
+        break;
+      // emu8086.inc macros
+      case 'print': case 'printn': {
+        const q = args[0] ?? '';
+        if (args.length !== 1 || !/^(['"]).*\1$/.test(q)) throw new Error(`line ${ins.line}: ${op} needs one quoted string`);
+        output += q.slice(1, -1) + (op === 'printn' ? '\r\n' : '');
+        break;
+      }
+      case 'putc':
+        if (args.length !== 1) throw new Error(`line ${ins.line}: putc needs one value`);
+        output += String.fromCharCode(get(A(), 1));
+        break;
       case 'ret': {
         if (regs[4] >= initialSp) { halted = true; break; }
         ip = pop();
