@@ -108,6 +108,7 @@ export function tokenize(src: string): Token[] {
       if (j < src.length && /[A-Za-z_]/.test(src[j])) {
         throw new CompileError(line, startCol, `bad number '${src.slice(i, j + 1)}'`);
       }
+      if (value > 65535) throw new CompileError(line, startCol, `${value} is too big for 16 bits (the limit is 65535)`);
       toks.push({ kind: 'number', value: String(value), line, col: startCol });
       i = j;
       continue;

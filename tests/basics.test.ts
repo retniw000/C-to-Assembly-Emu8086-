@@ -94,6 +94,20 @@ describe('errors', () => {
     expect(errorOf('int x; printf(x);')).toMatch(/^Line 1: printf needs a text format/);
   });
 
+  test('numbers too big for 16 bits', () => {
+    expect(errorOf('int x = 70000;')).toBe('Line 1: 70000 is too big for 16 bits (the limit is 65535)');
+    expect(errorOf('int x;\nx = 99999 + 1;')).toBe('Line 2: 99999 is too big for 16 bits (the limit is 65535)');
+  });
+
+  test('char values must fit in a byte', () => {
+    expect(errorOf('char c = 300;')).toBe("Line 1: 300 does not fit in a char (use -128 to 255)");
+  });
+
+  test('constant index outside the array', () => {
+    expect(errorOf('int a[3];\na[5] = 1;')).toBe('Line 2: index 5 is outside a[3] (use 0 to 2)');
+    expect(errorOf('int a[3]; printf("%d", a[-1]);')).toBe('Line 1: index -1 is outside a[3] (use 0 to 2)');
+  });
+
   test('unsupported format specifier', () => {
     expect(errorOf('printf("%5d", 1);')).toBe("Line 1: printf format '%5d' is not supported (use %d, %c, %s)");
   });
