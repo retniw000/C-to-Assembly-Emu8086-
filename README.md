@@ -80,4 +80,4 @@ npm test                      # converter tests (runs the output in an 8086 simu
 npx tauri build --no-bundle   # -> src-tauri/target/release/c2emu.exe
 ```
 
-Every push to `main` builds the exe on GitHub Actions. Tags like `v1.0.0` also publish it to Releases.
+Every push to `main` builds the exe and publishes it to Releases under the version in `package.json` (for example `v1.0.0`). Bump the version for a new release.
