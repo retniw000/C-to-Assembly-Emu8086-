@@ -1,6 +1,6 @@
 // Helper routines added to the output only when the program uses them.
 
-export type Helper = 'print_num' | 'read_num' | 'print_str' | 'read_str';
+export type Helper = 'print_num' | 'read_num' | 'read_char' | 'print_str' | 'read_str';
 
 const HELPERS: Record<Helper, string> = {
   // prints AX as a signed decimal number
@@ -80,6 +80,21 @@ rn_ret:
     ret
 read_num endp`,
 
+  // reads one key into AX; Enter becomes 0Ah ('\n') and moves to a new line
+  read_char: `read_char proc
+    mov ah, 1
+    int 21h
+    mov ah, 0
+    cmp al, 0Dh
+    jne rc_done
+    mov dl, 0Ah
+    mov ah, 2
+    int 21h
+    mov ax, 0Ah
+rc_done:
+    ret
+read_char endp`,
+
   // prints the 0-terminated string at SI
   print_str: `print_str proc
 ps_next:
@@ -127,7 +142,7 @@ rs_done:
 read_str endp`,
 };
 
-export const HELPER_ORDER: Helper[] = ['print_num', 'read_num', 'print_str', 'read_str'];
+export const HELPER_ORDER: Helper[] = ['print_num', 'read_num', 'read_char', 'print_str', 'read_str'];
 
 export function helperText(h: Helper): string {
   return HELPERS[h];

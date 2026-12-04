@@ -14,13 +14,13 @@ assume model stack data code name title page length size type seg high low mod e
 equ macro endm local public extrn extern include this label even align comment record width mask
 struc endif if else ifdef ifndef exitm purge rept irp irpc at common group small tiny medium large
 huge compact flat c pascal basic fortran syscall stdcall
-main start prog_end print_num read_num print_str read_str
+main start prog_end print_num read_num read_char print_str read_str
 `;
 
 const RESERVED = new Set(WORDS.split(/\s+/).filter(Boolean));
 
 // Shapes of labels the generator makes up itself.
-const GENERATED = /^(if_else|if_end|while_top|while_end|for_top|for_next|for_end|do_top|do_next|do_end|and_false|or_true|cmp_true|cmp_end|skip|msg|nl)\d*$|^(pn|rn|rs|ps)_/;
+const GENERATED = /^(if_else|if_end|while_top|while_end|for_top|for_next|for_end|do_top|do_next|do_end|and_false|or_true|cmp_true|cmp_end|skip|msg|nl)\d*$|^(pn|rn|rc|rs|ps)_/;
 
 /** Maps C names to assembler symbols. MASM symbols are case-insensitive. */
 export class NameTable {
