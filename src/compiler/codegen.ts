@@ -17,7 +17,7 @@ function fail(line: number, msg: string): never {
 }
 
 /** Text for a db list: printable runs in quotes, everything else as hex bytes. */
-export function dbItems(text: string): string[] {
+export function dbItems(text: string, crlf = true): string[] {
   const items: string[] = [];
   let run = '';
   const flush = () => {
@@ -26,7 +26,7 @@ export function dbItems(text: string): string[] {
   };
   for (const ch of text) {
     const code = ch.charCodeAt(0);
-    if (ch === '\n') {
+    if (ch === '\n' && crlf) {
       flush();
       items.push('0Dh', '0Ah');
     } else if (code >= 32 && code < 127 && ch !== "'") run += ch;
@@ -109,6 +109,10 @@ export class Generator {
       const asm = this.names.resolve(st.name);
       this.globals.set(st.name, { asm, type: st.type, size: st.size });
       const kind = st.type === 'int' ? 'dw' : 'db';
+      if (st.size !== undefined) {
+        this.dataLines.push({ name: asm, kind, items: this.arrayItems(st) });
+        return;
+      }
       let items = '?';
       if (topLevel && st.init) {
         const k = constValue(st.init);
@@ -120,10 +124,83 @@ export class Generator {
     if (st.init) this.genAssignTo({ kind: 'var', name: st.name, line: st.line }, st.init);
   }
 
+  private arrayItems(st: Extract<Stmt, { kind: 'decl' }>): string {
+    const size = st.size!;
+    const items: string[] = [];
+    let used = 0;
+    if (st.initStr !== undefined) {
+      items.push(...dbItems(st.initStr, false), '0');
+      used = st.initStr.length + 1;
+    } else if (st.initList) {
+      for (const v of st.initList) {
+        const k = constValue(v);
+        if (k === null) fail(v.line, 'array starting values must be plain numbers or characters');
+        items.push(st.type === 'char' && v.kind === 'char' ? charLit(k) : String(k));
+      }
+      used = st.initList.length;
+    }
+    const rest = size - used;
+    if (rest === 1) items.push('0');
+    else if (rest > 1) items.push(`${rest} dup(0)`);
+    return items.join(', ');
+  }
+
   private lookup(name: string, line: number): GlobalVar {
     const g = this.globals.get(name);
     if (!g) fail(line, `variable '${name}' is not declared`);
     return g;
+  }
+
+  private lookupArray(name: string, line: number): GlobalVar {
+    const g = this.lookup(name, line);
+    if (g.size === undefined) fail(line, `'${name}' is not an array`);
+    return g;
+  }
+
+  /** BX = byte offset of element `index` (does not touch AX when the index is simple). */
+  private genIndexToBx(g: GlobalVar, index: Expr) {
+    const s = this.simple(index);
+    if (s !== null) this.emit(`mov bx, ${s}`);
+    else {
+      this.genExpr(index);
+      this.emit('mov bx, ax');
+    }
+    if (g.type === 'int') this.emit('shl bx, 1');
+  }
+
+  /** Loads a variable or array element into AX. */
+  private genLoad(target: Expr) {
+    if (target.kind === 'index') {
+      const g = this.lookupArray(target.name, target.line);
+      this.genIndexToBx(g, target.index);
+      if (g.type === 'int') this.emit(`mov ax, ${g.asm}[bx]`);
+      else {
+        this.emit(`mov al, ${g.asm}[bx]`);
+        this.emit('cbw');
+      }
+      return;
+    }
+    this.genExpr(target);
+  }
+
+  /** Stores AX (or AL for chars) into a variable or array element. */
+  private storeAx(target: Expr) {
+    if (target.kind === 'var') {
+      const g = this.lookup(target.name, target.line);
+      if (g.size !== undefined) fail(target.line, `'${target.name}' is an array; use ${target.name}[i]`);
+      this.emit(g.type === 'int' ? `mov ${g.asm}, ax` : `mov ${g.asm}, al`);
+      return;
+    }
+    if (target.kind === 'index') {
+      const g = this.lookupArray(target.name, target.line);
+      const simpleIndex = this.simple(target.index) !== null;
+      if (!simpleIndex) this.emit('push ax');
+      this.genIndexToBx(g, target.index);
+      if (!simpleIndex) this.emit('pop ax');
+      this.emit(g.type === 'int' ? `mov ${g.asm}[bx], ax` : `mov ${g.asm}[bx], al`);
+      return;
+    }
+    fail(target.line, 'only variables and array elements can be assigned');
   }
 
   /** An operand usable directly as a 16-bit source, or null. */
@@ -320,6 +397,8 @@ export class Generator {
         }
         return;
       }
+      case 'index':
+        return this.genLoad(e);
       case 'unary':
         if (e.op === '-') {
           this.genExpr(e.arg);
@@ -398,36 +477,159 @@ export class Generator {
 
   /** target = value; leaves the value in AX. */
   private genAssignTo(target: Expr, value: Expr) {
-    if (target.kind !== 'var') fail(target.line, 'only plain variables can be assigned');
-    const g = this.lookup(target.name, target.line);
-    if (g.size !== undefined) fail(target.line, `'${target.name}' is an array; assign to ${target.name}[i]`);
+    if (target.kind === 'var') {
+      const g = this.lookup(target.name, target.line);
+      if (g.size !== undefined) fail(target.line, `'${target.name}' is an array; assign to ${target.name}[i]`);
+    }
     this.genExpr(value);
-    this.emit(g.type === 'int' ? `mov ${g.asm}, ax` : `mov ${g.asm}, al`);
+    this.storeAx(target);
   }
 
   private genIncDec(e: Extract<Expr, { kind: 'incdec' }>, wantValue: boolean) {
-    if (e.target.kind !== 'var') fail(e.line, `'${e.op}' on this is not supported`);
-    const g = this.lookup(e.target.name, e.line);
     const ins = e.op === '++' ? 'inc' : 'dec';
+    const t = e.target;
+    let mem: string;
+    let type: CType;
+    if (t.kind === 'index') {
+      const g = this.lookupArray(t.name, t.line);
+      this.genIndexToBx(g, t.index);
+      mem = `${g.asm}[bx]`;
+      type = g.type;
+    } else if (t.kind === 'var') {
+      const g = this.lookup(t.name, e.line);
+      if (g.size !== undefined) fail(e.line, `'${t.name}' is an array; use ${t.name}[i]${e.op}`);
+      mem = g.asm;
+      type = g.type;
+    } else fail(e.line, `'${e.op}' needs a variable`);
     const load = () => {
-      if (g.type === 'int') this.emit(`mov ax, ${g.asm}`);
+      if (type === 'int') this.emit(`mov ax, ${mem}`);
       else {
-        this.emit(`mov al, ${g.asm}`);
+        this.emit(`mov al, ${mem}`);
         this.emit('cbw');
       }
     };
     if (wantValue && !e.prefix) load();
-    this.emit(`${ins} ${g.asm}`);
+    this.emit(`${ins} ${mem}`);
     if (wantValue && e.prefix) load();
   }
 
   // ---------- calls ----------
   private genCall(e: Extract<Expr, { kind: 'call' }>, wantValue: boolean) {
-    if (e.name === 'printf') {
-      if (wantValue) fail(e.line, 'printf cannot be used as a value');
-      return this.genPrintf(e);
+    if (BUILTINS.has(e.name)) {
+      if (wantValue && e.name !== 'getchar') fail(e.line, `${e.name} cannot be used as a value`);
+      switch (e.name) {
+        case 'printf':
+          return this.genPrintf(e);
+        case 'scanf':
+          return this.genScanf(e);
+        case 'putchar':
+          return this.genPutchar(e);
+        case 'getchar':
+          this.argCount(e, 0);
+          this.emit('mov ah, 1');
+          this.emit('int 21h');
+          this.emit('mov ah, 0');
+          return;
+        case 'puts':
+          return this.genPuts(e);
+        case 'gets':
+          this.argCount(e, 1);
+          return this.genReadStr(e.args[0], false, e.line);
+        case 'fgets': {
+          this.argCount(e, 3);
+          const [buf, n, stream] = e.args;
+          if (stream.kind !== 'var' || stream.name !== 'stdin') fail(e.line, 'fgets reads from stdin: fgets(name, 50, stdin)');
+          const limit = n.kind === 'num' ? n.value : undefined;
+          if (limit !== undefined && limit < 1) fail(e.line, 'fgets size must be at least 1');
+          return this.genReadStr(buf, false, e.line, limit);
+        }
+      }
     }
     fail(e.line, `function '${e.name}' is not defined`);
+  }
+
+  private argCount(e: Extract<Expr, { kind: 'call' }>, n: number) {
+    if (e.args.length !== n) fail(e.line, `${e.name} takes ${n} value${n === 1 ? '' : 's'} but got ${e.args.length}`);
+  }
+
+  private charArray(arg: Expr, line: number): GlobalVar {
+    const name = arg.kind === 'var' ? arg.name : arg.kind === 'unary' && arg.op === '&' && arg.arg.kind === 'var' ? arg.arg.name : null;
+    const g = name ? this.globals.get(name) : undefined;
+    if (!g || g.size === undefined || g.type !== 'char') fail(line, '%s needs a char array, e.g. char name[20]');
+    return g;
+  }
+
+  private printDl(dl: string) {
+    this.emit(`mov dl, ${dl}`);
+    this.emit('mov ah, 2');
+    this.emit('int 21h');
+  }
+
+  private genPutchar(e: Extract<Expr, { kind: 'call' }>) {
+    this.argCount(e, 1);
+    const v = e.args[0];
+    if (v.kind === 'char' || v.kind === 'num') {
+      if (v.value === 10) {
+        this.printDl('0Dh');
+        this.printDl('0Ah');
+      } else this.printDl(charLit(v.value));
+      return;
+    }
+    this.genExpr(v);
+    this.printDl('al');
+  }
+
+  private genPuts(e: Extract<Expr, { kind: 'call' }>) {
+    this.argCount(e, 1);
+    const v = e.args[0];
+    if (v.kind === 'str') return this.printText(v.value + '\n');
+    this.genPrintStr(this.charArray(v, e.line));
+    this.printText('\n');
+  }
+
+  private genPrintStr(g: GlobalVar) {
+    this.helpers.add('print_str');
+    this.emit(`lea si, ${g.asm}`);
+    this.emit('call print_str');
+  }
+
+  /** Reads text into a char array. stopAtSpace: scanf %s; otherwise the whole line. */
+  private genReadStr(arg: Expr, stopAtSpace: boolean, line: number, limit?: number) {
+    const g = this.charArray(arg, line);
+    const max = Math.min(limit ?? g.size!, g.size!) - 1;
+    this.helpers.add('read_str');
+    this.emit(`lea di, ${g.asm}`);
+    this.emit(`mov cx, ${max}`);
+    this.emit(`mov bl, ${stopAtSpace ? 1 : 0}`);
+    this.emit('call read_str');
+  }
+
+  private genScanf(e: Extract<Expr, { kind: 'call' }>) {
+    const fmt = e.args[0];
+    if (!fmt || fmt.kind !== 'str') fail(e.line, 'scanf needs a text format first, e.g. scanf("%d", &x)');
+    const specs = parseFormat(fmt.value, e.line, 'scanf').filter((p) => p.kind === 'spec');
+    const args = e.args.slice(1);
+    if (args.length !== specs.length)
+      fail(e.line, `scanf needs ${specs.length} variable${specs.length === 1 ? '' : 's'} for its format but got ${args.length}`);
+    specs.forEach((sp, i) => {
+      const a = args[i];
+      if (sp.kind !== 'spec') return;
+      if (sp.spec === 's' || sp.spec === 'line') return this.genReadStr(a, sp.spec === 's', e.line);
+      if (!(a.kind === 'unary' && a.op === '&')) {
+        const shown = a.kind === 'var' || a.kind === 'index' ? (a.kind === 'var' ? a.name : `${a.name}[...]`) : 'the variable';
+        fail(e.line, `scanf needs '&' before ${shown}, e.g. &${a.kind === 'var' ? a.name : 'x'}`);
+      }
+      const target = a.arg;
+      if (sp.spec === 'd') {
+        this.helpers.add('read_num');
+        this.emit('call read_num');
+      } else {
+        this.emit('mov ah, 1');
+        this.emit('int 21h');
+        this.emit('mov ah, 0');
+      }
+      this.storeAx(target);
+    });
   }
 
   private printText(text: string) {
@@ -478,8 +680,10 @@ export class Generator {
           this.emit('mov ah, 2');
           this.emit('int 21h');
           break;
-        default:
-          fail(e.line, `printf %${s.spec} is not supported yet`);
+        case 's':
+          if (v.kind === 'str') this.printText(v.value);
+          else this.genPrintStr(this.charArray(v, e.line));
+          break;
       }
     }
   }
@@ -502,7 +706,7 @@ export function parseFormat(fmt: string, line: number, fn: 'printf' | 'scanf'): 
       continue;
     }
     const rest = fmt.slice(i);
-    const m = rest.match(/^%(d|i|c|s)/) ?? (fn === 'scanf' ? rest.match(/^%(\[\^\\n\])/) : null);
+    const m = rest.match(/^%(d|i|c|s)/) ?? (fn === 'scanf' ? rest.match(/^%(\[\^\n\])/) : null);
     if (!m) {
       const bad = rest.match(/^%[-+ #0-9.*]*[a-zA-Z]?/)?.[0] ?? '%';
       fail(line, `${fn} format '${bad}' is not supported (use %d, %c, %s)`);
