@@ -11,7 +11,8 @@ It's a single portable `.exe`: no installer, no internet, nothing to set up.
 2. Type C on the left. You don't need `main()`: plain statements are fine.
 3. The assembly appears on the right as you type.
 4. Pick the template your class uses: **COM** (`org 100h`) or **EXE** (`.model small`).
-5. Click **Copy** or **Save .asm**, then open it in emu8086 and run.
+5. Leave **emu8086.inc** and **registers** ticked for the shortest output, or untick them (see below).
+6. Click **Copy** or **Save .asm**, then open it in emu8086 and run.
 
 If a line can't be converted, the bar at the bottom says which line and why. Click the message to jump to that line.
 
@@ -27,34 +28,77 @@ printf("Sum: %d\n", sum);
 becomes
 
 ```asm
+include 'emu8086.inc'
+
 org 100h
 
     jmp start
 
-a    dw 5
-b    dw 7
-sum  dw ?
-msg1 db 'Sum: $'
-msg2 db 0Dh, 0Ah, '$'
+a   dw 5
+b   dw 7
+sum dw ?
 
 start:
     mov ax, a
     add ax, b
     mov sum, ax
-    lea dx, msg1
-    mov ah, 9
-    int 21h
+    print 'Sum: '
     mov ax, sum
     call print_num
-    lea dx, msg2
-    mov ah, 9
-    int 21h
+    putc 0Dh
+    putc 0Ah
     ret
 
-print_num proc
-    ...
-print_num endp
+define_print_num
+define_print_num_uns
+
+end
 ```
+
+## Registers
+
+With **registers** ticked (the default), variables are kept in CX, DX, SI and DI instead of memory, and numbers
+are written like `0008H`, so the code reads like hand-written assembly:
+
+```c
+int c = 8 / 4;
+int d = 8 * 4;
+```
+
+```asm
+org 100h
+
+    mov ax, 0008H
+    mov bx, 0004H
+    cwd
+    idiv bx
+    mov cx, ax
+    mov ax, 0008H
+    mov bx, 0004H
+    mul bx
+    mov dx, ax
+    ret
+```
+
+`cwd` sets DX before the division: `div`/`idiv` divide DX:AX, so leftover DX would give a wrong answer or a
+divide error. When an instruction or call would overwrite a register that still holds a variable (DX during a
+division, CX for `scan_num`), it is saved with `push`/`pop` around it.
+
+Variables after the fourth, arrays, and variables used inside your own functions stay in memory.
+Untick **registers** to keep every variable in memory (`dw` / `db`).
+
+## emu8086.inc or self-contained
+
+With **emu8086.inc** ticked (the default), input and output use the library that ships with emu8086:
+`print` / `printn` / `putc` for text, `scan_num` for `scanf("%d")`, `print_num` for `%d`, `get_string` for
+`gets` / `fgets`, `print_string` for `%s` and `puts`. Only the `define_...` lines you need are added. This makes
+the output about half as long.
+
+Untick it if your class wants everything written out by hand: the output then uses only `int 21h` and adds its
+own `print_num`, `read_num`, `read_str` procedures.
+
+Two small differences with the library: `scanf("%d")` ends at Enter only (not at a space), and when a
+`gets` buffer is full, extra keys are no longer shown.
 
 ## What C it understands
 
