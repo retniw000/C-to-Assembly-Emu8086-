@@ -9,7 +9,11 @@ interface GlobalVar {
   type: CType;
   size?: number; // set for arrays
   local?: boolean; // params and locals live in the stack frame as words
+  reg?: boolean; // register mode: lives in a register (asm = cx/dx/si/di)
 }
+
+/** Registers that can hold C variables in register mode, in the order they are handed out. */
+const POOL = ['cx', 'dx', 'si', 'di'];
 
 interface FuncInfo {
   decl: FuncDecl;
@@ -69,23 +73,114 @@ export class Generator {
   private loops: { brk: string; cont: string; usedBrk: boolean; usedCont: boolean }[] = [];
   private funcs = new Map<string, FuncInfo>();
   private fn: FuncCtx | null = null;
+  private libProcs = new Set<LibProc>();
+  // register mode
+  private regOf = new Map<string, string>(); // C name -> register
+  private needsZero: string[] = []; // registers read before they are first written
+  private live = new Set<string>(); // registers already holding a variable's value
+  private destReg: string | null = null; // register about to be overwritten anyway
 
-  constructor(private program: Program) {}
+  /**
+   * lib: use emu8086.inc (PRINT/PRINTN/PUTC macros, SCAN_NUM, PRINT_NUM, ...) instead of own helpers.
+   * regs: keep variables in CX, DX, SI, DI instead of memory, numbers written as 0008H.
+   */
+  constructor(
+    private program: Program,
+    private lib = false,
+    private regs = false,
+  ) {}
 
   generate(): Parts {
     for (const f of this.program.functions) {
       if (BUILTINS.has(f.name)) fail(f.line, `'${f.name}' is a built-in function and cannot be redefined`);
       this.funcs.set(f.name, { decl: f, asm: this.names.resolve(f.name) });
     }
+    if (this.regs) this.planRegisters();
+    for (const r of this.needsZero) {
+      this.emit(`mov ${r}, ${hexWord(0)}`);
+      this.live.add(r);
+    }
     for (const st of this.program.body) this.genStmt(st, true);
     const mainCode = this.code;
     const userProcs = [...this.funcs.values()].map((f) => this.genFunction(f));
+    const procs = [...userProcs, ...HELPER_ORDER.filter((h) => this.helpers.has(h)).map(helperText)];
+    const defines = LIB_ORDER.filter((p) => this.libProcs.has(p)).flatMap((p) => LIB_DEFINES[p]);
+    // only include emu8086.inc when something from it is actually used
+    const macro = /^\s+(print|printn|putc)\s/;
+    const usesLib = defines.length > 0 || [...mainCode, ...procs.join('\n').split('\n')].some((l) => macro.test(l));
     return {
       data: this.formatData(),
       code: mainCode,
-      procs: [...userProcs, ...HELPER_ORDER.filter((h) => this.helpers.has(h)).map(helperText)],
+      procs,
       usesProgEnd: this.usesProgEnd,
+      lib: this.lib && usesLib,
+      defines,
     };
+  }
+
+  // ---------- register mode ----------
+  /** Picks a register for each plain variable of the main program, in the order they are declared. */
+  private planRegisters() {
+    const inFuncs = new Set<string>();
+    for (const f of this.program.functions) f.body.forEach((st) => stmtNames(st, inFuncs));
+    const decls: Extract<Stmt, { kind: 'decl' }>[] = [];
+    const collect = (st: Stmt | undefined) => {
+      if (!st) return;
+      if (st.kind === 'decl') decls.push(st);
+      else if (st.kind === 'block') st.body.forEach(collect);
+      else if (st.kind === 'if') {
+        collect(st.then);
+        collect(st.else);
+      } else if (st.kind === 'while' || st.kind === 'doWhile') collect(st.body);
+      else if (st.kind === 'for') {
+        collect(st.init);
+        collect(st.body);
+      }
+    };
+    this.program.body.forEach(collect);
+    const arrays = new Set(decls.filter((d) => d.size !== undefined).map((d) => d.name));
+    let next = 0;
+    for (const d of decls) {
+      if (d.size !== undefined || arrays.has(d.name) || inFuncs.has(d.name) || this.regOf.has(d.name)) continue;
+      if (next >= POOL.length) break;
+      this.regOf.set(d.name, POOL[next++]);
+    }
+    // A memory variable starts at 0 (dw ?); a register does not. Zero it only if it may be read first.
+    for (const [name, reg] of this.regOf) {
+      const body = this.program.body;
+      const k = body.findIndex((st) => st.kind === 'decl' && st.name === name);
+      const decl = body[k] as Extract<Stmt, { kind: 'decl' }> | undefined;
+      if (decl?.init) continue;
+      let zero = k < 0; // declared inside a block or loop: be safe
+      if (!zero) {
+        for (const st of body.slice(k + 1)) {
+          if (writesFirst(st, name)) break;
+          const used = new Set<string>();
+          stmtNames(st, used);
+          if (used.has(name)) {
+            zero = true;
+            break;
+          }
+        }
+      }
+      if (zero) this.needsZero.push(reg);
+    }
+  }
+
+  /** Runs body with the live variable registers in `clobbers` saved on the stack around it. */
+  private saving(clobbers: string[], body: () => void) {
+    if (!this.regs || this.fn) return body();
+    const regs = POOL.filter((r) => clobbers.includes(r) && this.live.has(r) && r !== this.destReg);
+    for (const r of regs) this.emit(`push ${r}`);
+    body();
+    for (const r of [...regs].reverse()) this.emit(`pop ${r}`);
+  }
+
+  /** The register a variable target lives in, or null. */
+  private regTarget(target: Expr): string | null {
+    if (target.kind !== 'var') return null;
+    const g = this.findVar(target.name);
+    return g?.reg ? g.asm : null;
   }
 
   // ---------- user functions ----------
@@ -164,12 +259,14 @@ export class Generator {
     const f = info.decl;
     if (wantValue && f.returnType === 'void') fail(e.line, `${e.name} does not return a value`);
     this.argCount(e, f.params.length);
-    for (let i = e.args.length - 1; i >= 0; i--) {
-      this.genExpr(e.args[i]);
-      this.emit('push ax');
-    }
-    this.emit(`call ${info.asm}`);
-    if (e.args.length) this.emit(`add sp, ${2 * e.args.length}`);
+    this.saving(POOL, () => {
+      for (let i = e.args.length - 1; i >= 0; i--) {
+        this.genExpr(e.args[i]);
+        this.emit('push ax');
+      }
+      this.emit(`call ${info.asm}`);
+      if (e.args.length) this.emit(`add sp, ${2 * e.args.length}`);
+    });
   }
 
   // ---------- emit helpers ----------
@@ -209,6 +306,18 @@ export class Generator {
     if (this.fn) {
       // the slot was assigned in genFunction
       if (st.init) this.genAssignTo({ kind: 'var', name: st.name, line: st.line }, st.init);
+      return;
+    }
+    const reg = this.regOf.get(st.name);
+    if (reg) {
+      const known = this.globals.get(st.name);
+      if (known && known.type !== st.type) fail(st.line, `'${st.name}' is already declared as ${known.type}`);
+      if (!known) this.globals.set(st.name, { asm: reg, type: st.type, local: true, reg: true });
+      if (st.init) {
+        const target: Expr = { kind: 'var', name: st.name, line: st.line };
+        this.genExprStmt({ kind: 'assign', op: '=', target, value: st.init, line: st.line });
+      }
+      this.live.add(reg);
       return;
     }
     const existing = this.globals.get(st.name);
@@ -330,7 +439,7 @@ export class Generator {
 
   /** An operand usable directly as a 16-bit source, or null. */
   private simple(e: Expr): string | null {
-    if (e.kind === 'num') return String(e.value);
+    if (e.kind === 'num') return this.regs ? hexWord(e.value) : String(e.value);
     if (e.kind === 'char') return charLit(e.value);
     if (e.kind === 'var') {
       const g = this.findVar(e.name);
@@ -434,6 +543,21 @@ export class Generator {
     return e.kind === 'binary' && e.op in Generator.JUMP_TRUE;
   }
 
+  /** Sets the flags for a comparison: cmp reg, x straight on a register variable. */
+  private genCompare(e: Extract<Expr, { kind: 'binary' }>) {
+    const l = this.regs ? this.simple(e.left) : null;
+    if (l !== null && POOL.includes(l)) {
+      const r = this.simple(e.right);
+      if (r !== null) this.emit(`cmp ${l}, ${r}`);
+      else {
+        this.genExpr(e.right);
+        this.emit(`cmp ${l}, ax`);
+      }
+      return;
+    }
+    this.emit(`cmp ax, ${this.genOperands(e.left, e.right)}`);
+  }
+
   /** Falls through when e is true, jumps to falseL when false. */
   private genCond(e: Expr, falseL: string): void {
     if (e.kind === 'num' || e.kind === 'char') {
@@ -441,7 +565,7 @@ export class Generator {
       return;
     }
     if (this.isCompare(e)) {
-      this.emit(`cmp ax, ${this.genOperands(e.left, e.right)}`);
+      this.genCompare(e);
       this.emit(`${Generator.JUMP_FALSE[e.op]} ${falseL}`);
       return;
     }
@@ -473,7 +597,7 @@ export class Generator {
       return;
     }
     if (this.isCompare(e)) {
-      this.emit(`cmp ax, ${this.genOperands(e.left, e.right)}`);
+      this.genCompare(e);
       this.emit(`${Generator.JUMP_TRUE[e.op]} ${trueL}`);
       return;
     }
@@ -499,6 +623,17 @@ export class Generator {
   }
 
   private genExprStmt(e: Expr) {
+    if (e.kind === 'assign') {
+      // register targets: mov cx, 0008H / add cx, si instead of going through AX
+      const reg = this.regTarget(e.target);
+      const s = reg ? this.simple(e.value) : null;
+      if (reg && s !== null && (e.op === '=' || e.op === '+=' || e.op === '-=')) {
+        if (e.op === '=' && s !== reg) this.emit(`mov ${reg}, ${s}`);
+        if (e.op === '+=') this.emit(`add ${reg}, ${s}`);
+        if (e.op === '-=') this.emit(`sub ${reg}, ${s}`);
+        return;
+      }
+    }
     if (e.kind === 'incdec') return this.genIncDec(e, false);
     if (e.kind === 'call') return this.genCall(e, false);
     this.genExpr(e);
@@ -572,15 +707,20 @@ export class Generator {
         return;
       case '*':
       case '/':
-      case '%':
-        if (r !== 'bx') this.emit(`mov bx, ${r}`);
-        if (e.op === '*') this.emit('imul bx');
-        else {
-          this.emit('cwd');
-          this.emit('idiv bx');
-          if (e.op === '%') this.emit('mov ax, dx');
-        }
+      case '%': {
+        // a register other than DX can be used directly; DX is overwritten by cwd
+        const src = r === 'bx' || (this.regs && ['cx', 'si', 'di'].includes(r)) ? r : 'bx';
+        if (src === 'bx' && r !== 'bx') this.emit(`mov bx, ${r}`);
+        this.saving(['dx'], () => {
+          if (e.op === '*') this.emit(this.regs ? `mul ${src}` : `imul ${src}`); // same low word
+          else {
+            this.emit('cwd');
+            this.emit(`idiv ${src}`);
+            if (e.op === '%') this.emit('mov ax, dx');
+          }
+        });
         return;
+      }
     }
   }
 
@@ -607,7 +747,11 @@ export class Generator {
       const g = this.lookup(target.name, target.line);
       if (g.size !== undefined) fail(target.line, `'${target.name}' is an array; assign to ${target.name}[i]`);
     }
+    const outer = this.destReg;
+    const reg = this.regTarget(target);
+    if (reg && target.kind === 'var' && !exprNames(value).has(target.name)) this.destReg = reg;
     this.genExpr(value);
+    this.destReg = outer;
     this.storeAx(target);
   }
 
@@ -624,7 +768,7 @@ export class Generator {
     } else if (t.kind === 'var') {
       const g = this.lookup(t.name, e.line);
       if (g.size !== undefined) fail(e.line, `'${t.name}' is an array; use ${t.name}[i]${e.op}`);
-      mem = g.local ? `word ptr ${g.asm}` : g.asm;
+      mem = g.reg ? g.asm : g.local ? `word ptr ${g.asm}` : g.asm;
       type = g.local ? 'int' : g.type;
     } else fail(e.line, `'${e.op}' needs a variable`);
     const load = () => {
@@ -653,7 +797,7 @@ export class Generator {
         case 'getchar':
           this.argCount(e, 0);
           this.helpers.add('read_char');
-          this.emit('call read_char');
+          this.saving(['dx'], () => this.emit('call read_char'));
           return;
         case 'puts':
           return this.genPuts(e);
@@ -685,9 +829,26 @@ export class Generator {
   }
 
   private printDl(dl: string) {
-    this.emit(`mov dl, ${dl}`);
-    this.emit('mov ah, 2');
-    this.emit('int 21h');
+    if (this.lib) {
+      this.emit(`putc ${dl}`);
+      return;
+    }
+    this.saving(['dx'], () => {
+      this.emit(`mov dl, ${dl}`);
+      this.emit('mov ah, 2');
+      this.emit('int 21h');
+    });
+  }
+
+  private usePrintNum() {
+    if (this.lib) this.libProcs.add('print_num');
+    else this.helpers.add('print_num');
+  }
+
+  /** Moves to a new line after Enter: emu8086.inc input procs do not echo it. */
+  private libNewline() {
+    this.emit('putc 0Dh');
+    this.emit('putc 0Ah');
   }
 
   private genPutchar(e: Extract<Expr, { kind: 'call' }>) {
@@ -713,20 +874,40 @@ export class Generator {
   }
 
   private genPrintStr(g: GlobalVar) {
-    this.helpers.add('print_str');
-    this.emit(`lea si, ${g.asm}`);
-    this.emit('call print_str');
+    this.saving(this.lib ? ['si'] : ['si', 'dx'], () => {
+      this.emit(`lea si, ${g.asm}`);
+      if (this.lib) {
+        this.libProcs.add('print_string');
+        this.emit('call print_string');
+        return;
+      }
+      this.helpers.add('print_str');
+      this.emit('call print_str');
+    });
   }
 
   /** Reads text into a char array. stopAtSpace: scanf %s; otherwise the whole line. */
   private genReadStr(arg: Expr, stopAtSpace: boolean, line: number, limit?: number) {
     const g = this.charArray(arg, line);
     const max = Math.min(limit ?? g.size!, g.size!) - 1;
+    if (this.lib && !stopAtSpace) {
+      // GET_STRING: DX = buffer size including the closing 0
+      this.libProcs.add('get_string');
+      this.saving(['di', 'dx'], () => {
+        this.emit(`lea di, ${g.asm}`);
+        this.emit(`mov dx, ${max + 1}`);
+        this.emit('call get_string');
+      });
+      this.libNewline();
+      return;
+    }
     this.helpers.add('read_str');
-    this.emit(`lea di, ${g.asm}`);
-    this.emit(`mov cx, ${max}`);
-    this.emit(`mov bl, ${stopAtSpace ? 1 : 0}`);
-    this.emit('call read_str');
+    this.saving(['si', 'di', 'cx', 'dx'], () => {
+      this.emit(`lea di, ${g.asm}`);
+      this.emit(`mov cx, ${max}`);
+      this.emit(`mov bl, ${stopAtSpace ? 1 : 0}`);
+      this.emit('call read_str');
+    });
   }
 
   private genScanf(e: Extract<Expr, { kind: 'call' }>) {
@@ -745,19 +926,51 @@ export class Generator {
         fail(e.line, `scanf needs '&' before ${shown}, e.g. &${a.kind === 'var' ? a.name : 'x'}`);
       }
       const target = a.arg;
-      if (sp.spec === 'd') {
-        this.helpers.add('read_num');
-        this.emit('call read_num');
-      } else {
-        this.helpers.add('read_char');
-        this.emit('call read_char');
+      const reg = this.regTarget(target);
+      const outer = this.destReg;
+      this.destReg = reg;
+      if (sp.spec === 'd' && this.lib) {
+        // SCAN_NUM leaves the number in CX
+        this.libProcs.add('scan_num');
+        let stored = false;
+        this.saving(['cx'], () => {
+          this.emit('call scan_num');
+          if (reg) {
+            if (reg !== 'cx') this.emit(`mov ${reg}, cx`);
+            stored = true;
+          } else this.emit('mov ax, cx');
+        });
+        this.libNewline();
+        this.destReg = outer;
+        if (!stored) this.storeAx(target);
+        return;
       }
+      this.saving(sp.spec === 'd' ? ['cx', 'dx'] : ['dx'], () => {
+        if (sp.spec === 'd') {
+          this.helpers.add('read_num');
+          this.emit('call read_num');
+        } else {
+          this.helpers.add('read_char');
+          this.emit('call read_char');
+        }
+      });
+      this.destReg = outer;
       this.storeAx(target);
     });
   }
 
   private printText(text: string) {
     if (text === '') return;
+    if (this.lib) return this.printTextLib(text);
+    this.printTextDos(text);
+  }
+
+  /** int 21h / 09h strings from the data section. */
+  private printTextDos(text: string) {
+    this.saving(['dx'], () => this.printTextDosRaw(text));
+  }
+
+  private printTextDosRaw(text: string) {
     // '$' ends an int 21h/09h string, so print it on its own
     const parts = text.split('$');
     parts.forEach((part, i) => {
@@ -771,6 +984,25 @@ export class Generator {
         this.emit('mov ah, 2');
         this.emit('int 21h');
       }
+    });
+  }
+
+  /** emu8086.inc: PRINT 'text' / PRINTN 'text' (adds a new line) / PUTC for a lone new line. */
+  private printTextLib(text: string) {
+    const lines = text.split('\n');
+    lines.forEach((part, i) => {
+      const newline = i < lines.length - 1;
+      if (part === '') {
+        if (newline) this.libNewline();
+        return;
+      }
+      const q = libQuote(part);
+      if (q === null) {
+        // characters a macro argument cannot carry: fall back to a db string
+        this.printTextDos(newline ? part + '\n' : part);
+        return;
+      }
+      this.emit(`${newline ? 'printn' : 'print'} ${q}`);
     });
   }
 
@@ -792,17 +1024,15 @@ export class Generator {
       switch (s.spec) {
         case 'd':
           this.genExpr(v);
-          this.helpers.add('print_num');
-          this.emit('call print_num');
+          this.usePrintNum();
+          this.saving(this.lib ? [] : ['cx', 'dx'], () => this.emit('call print_num'));
           break;
         case 'c':
-          if (v.kind === 'char') this.emit(`mov dl, ${charLit(v.value)}`);
+          if (v.kind === 'char') this.printDl(charLit(v.value));
           else {
             this.genExpr(v);
-            this.emit('mov dl, al');
+            this.printDl('al');
           }
-          this.emit('mov ah, 2');
-          this.emit('int 21h');
           break;
         case 's':
           if (v.kind === 'str') this.printText(v.value);
@@ -844,6 +1074,116 @@ export function parseFormat(fmt: string, line: number, fn: 'printf' | 'scanf'): 
   if (text) parts.push({ kind: 'text', text });
   return parts;
 }
+
+/** 16-bit number in the 0008H style. */
+export function hexWord(n: number): string {
+  const h = (n & 0xffff).toString(16).toUpperCase().padStart(4, '0');
+  return (/^[A-F]/.test(h) ? '0' : '') + h + 'H';
+}
+
+/** Variable and array names an expression mentions. */
+function exprNames(e: Expr, out = new Set<string>()): Set<string> {
+  switch (e.kind) {
+    case 'var':
+      out.add(e.name);
+      break;
+    case 'index':
+      out.add(e.name);
+      exprNames(e.index, out);
+      break;
+    case 'unary':
+      exprNames(e.arg, out);
+      break;
+    case 'binary':
+    case 'logical':
+      exprNames(e.left, out);
+      exprNames(e.right, out);
+      break;
+    case 'assign':
+      exprNames(e.target, out);
+      exprNames(e.value, out);
+      break;
+    case 'incdec':
+      exprNames(e.target, out);
+      break;
+    case 'call':
+      e.args.forEach((a) => exprNames(a, out));
+      break;
+  }
+  return out;
+}
+
+function stmtNames(st: Stmt | undefined, out: Set<string>): void {
+  if (!st) return;
+  switch (st.kind) {
+    case 'decl':
+      out.add(st.name);
+      if (st.init) exprNames(st.init, out);
+      st.initList?.forEach((v) => exprNames(v, out));
+      return;
+    case 'expr':
+      exprNames(st.expr, out);
+      return;
+    case 'if':
+      exprNames(st.cond, out);
+      stmtNames(st.then, out);
+      stmtNames(st.else, out);
+      return;
+    case 'while':
+    case 'doWhile':
+      exprNames(st.cond, out);
+      stmtNames(st.body, out);
+      return;
+    case 'for':
+      stmtNames(st.init, out);
+      if (st.cond) exprNames(st.cond, out);
+      if (st.step) exprNames(st.step, out);
+      stmtNames(st.body, out);
+      return;
+    case 'return':
+      if (st.value) exprNames(st.value, out);
+      return;
+    case 'block':
+      st.body.forEach((s) => stmtNames(s, out));
+      return;
+  }
+}
+
+/** True when the statement gives `name` a value before anything reads it (x = ..., scanf("%d", &x)). */
+function writesFirst(st: Stmt, name: string): boolean {
+  if (st.kind === 'for') return st.init !== undefined && writesFirst(st.init, name);
+  if (st.kind !== 'expr') return false;
+  const e = st.expr;
+  if (e.kind === 'assign' && e.op === '=' && e.target.kind === 'var' && e.target.name === name)
+    return !exprNames(e.value).has(name);
+  if (e.kind === 'call' && e.name === 'scanf') {
+    const others = new Set<string>();
+    let found = false;
+    for (const a of e.args.slice(1)) {
+      if (a.kind === 'unary' && a.op === '&' && a.arg.kind === 'var' && a.arg.name === name) found = true;
+      else exprNames(a, others);
+    }
+    return found && !others.has(name);
+  }
+  return false;
+}
+
+/** Quotes text for a PRINT/PRINTN argument, or null if it cannot be one. */
+function libQuote(text: string): string | null {
+  if (![...text].every((c) => c.charCodeAt(0) >= 32 && c.charCodeAt(0) < 127)) return null;
+  if (!text.includes("'")) return `'${text}'`;
+  if (!text.includes('"')) return `"${text}"`;
+  return null;
+}
+
+type LibProc = 'scan_num' | 'print_num' | 'print_string' | 'get_string';
+const LIB_ORDER: LibProc[] = ['scan_num', 'print_num', 'print_string', 'get_string'];
+const LIB_DEFINES: Record<LibProc, string[]> = {
+  scan_num: ['define_scan_num'],
+  print_num: ['define_print_num', 'define_print_num_uns'], // PRINT_NUM calls PRINT_NUM_UNS
+  print_string: ['define_print_string'],
+  get_string: ['define_get_string'],
+};
 
 function checkChar(v: number, line: number) {
   if (v < -128 || v > 255) fail(line, `${v} does not fit in a char (use -128 to 255)`);

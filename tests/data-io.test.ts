@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { asmOf, errorOf, run, TEMPLATES } from './helpers';
+import { asmOf, errorOf, run, runOne, TEMPLATES } from './helpers';
 
 describe.each(TEMPLATES)('arrays, chars and strings (%s)', (t) => {
   test('int array with initialiser list', () => {
@@ -82,11 +82,15 @@ describe.each(TEMPLATES)('input (%s)', (t) => {
 
   test('input never overflows the array', () => {
     const c = 'char n[4]; int after = 7; gets(n); puts(n); printf("%d", after);';
-    expect(run(c, 'abcdef\r', t)).toBe('abcdef\r\nabc\r\n7');
+    expect(runOne(c, 'abcdef\r', t, false)).toBe('abcdef\r\nabc\r\n7');
+    // emu8086.inc GET_STRING stops echoing once the buffer is full
+    expect(runOne(c, 'abcdef\r', t, true)).toBe('abc\r\nabc\r\n7');
   });
 
   test('fgets uses the smaller of n and the array size', () => {
-    expect(run('char n[10]; fgets(n, 3, stdin); puts(n);', 'abcdef\r', t)).toBe('abcdef\r\nab\r\n');
+    const c = 'char n[10]; fgets(n, 3, stdin); puts(n);';
+    expect(runOne(c, 'abcdef\r', t, false)).toBe('abcdef\r\nab\r\n');
+    expect(runOne(c, 'abcdef\r', t, true)).toBe('ab\r\nab\r\n');
   });
 });
 

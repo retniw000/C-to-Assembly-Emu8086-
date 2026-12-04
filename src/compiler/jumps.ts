@@ -9,6 +9,14 @@ const INVERSE: Record<string, string> = {
 };
 
 const MAX_INSTR_BYTES = 6; // longest 8086 instruction the generator emits
+
+/** Upper bound on the bytes one line becomes. emu8086.inc macros expand to several instructions. */
+function lineBytes(l: string): number {
+  const m = l.match(/^\s+(print|printn|putc)\b\s*(.*)$/i);
+  if (!m) return MAX_INSTR_BYTES;
+  if (m[1].toLowerCase() === 'putc') return 10; // push ax / mov al / mov ah / int 10h / pop ax
+  return 30 + m[2].length; // string stored inline plus the print loop
+}
 const SHORT_RANGE = 120; // stay a little inside 127 to be safe
 
 const isLabel = (l: string) => /^[A-Za-z_][\w]*:\s*$/.test(l);
@@ -30,8 +38,8 @@ export function fixLongJumps(input: string[]): string[] {
       if (target === undefined) continue;
       const [from, to] = target > i ? [i + 1, target] : [target + 1, i + 1];
       let count = 0;
-      for (let k = from; k < to; k++) if (isInstr(lines[k])) count++;
-      if (count * MAX_INSTR_BYTES <= SHORT_RANGE) continue;
+      for (let k = from; k < to; k++) if (isInstr(lines[k])) count += lineBytes(lines[k]);
+      if (count <= SHORT_RANGE) continue;
       const name = `skip${++skip}`;
       lines = [
         ...lines.slice(0, i),

@@ -15,6 +15,9 @@ equ macro endm local public extrn extern include this label even align comment r
 struc endif if else ifdef ifndef exitm purge rept irp irpc at common group small tiny medium large
 huge compact flat
 main start prog_end print_num read_num read_char print_str read_str
+putc print printn gotoxy cursoroff cursoron scan_num print_num_uns print_string get_string
+clear_screen pthis define_scan_num define_print_num define_print_num_uns define_print_string
+define_get_string define_clear_screen define_pthis
 `;
 
 const RESERVED = new Set(WORDS.split(/\s+/).filter(Boolean));
