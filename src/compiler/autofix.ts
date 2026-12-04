@@ -120,15 +120,43 @@ export function fixTokens(input: Token[], fixes: Fix[]): Token[] {
     out.push(t);
   }
   toks = out;
-  return toks;
+
+  // putchar c   ->  putchar(c)   (a call written without brackets, up to ; or the end of the line)
+  const known = new Set([...BUILTIN_NAMES, ...funcs]);
+  const withParens: Token[] = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    withParens.push(t);
+    const nx = toks[i + 1];
+    const startsValue = nx && nx.line === t.line && ['ident', 'number', 'char', 'string'].includes(nx.kind);
+    const prev = toks[i - 1];
+    if (t.kind !== 'ident' || !known.has(t.value) || !startsValue || (prev && prev.kind === 'keyword' && TYPES.has(prev.value)))
+      continue;
+    let k = i + 1;
+    while (k < toks.length && toks[k].kind !== 'eof' && toks[k].line === t.line && !isP(toks[k], ';')) k++;
+    withParens.push(tok('(', t), ...toks.slice(i + 1, k), tok(')', toks[k - 1]));
+    fixes.push({ line: t.line, message: `added brackets: ${t.value}(...)` });
+    i = k - 1;
+  }
+  return withParens;
 }
 
-const tok = (value: string, at: Token): Token => ({ kind: 'punct', value, line: at.line, col: at.col });
+/** A new punctuation token placed just after `at`, so errors point at it and not at `at`. */
+const tok = (value: string, at: Token): Token => ({
+  kind: 'punct',
+  value,
+  line: at.line,
+  col: at.col + Math.max(1, at.kind === 'eof' ? 0 : at.value.length) + (at.kind === 'string' ? 2 : 0),
+});
 
 /** Repairs what the error points at; returns the new tokens, or null if it cannot. */
 export function fixError(e: CompileError, toks: Token[], fixes: Fix[]): Token[] | null {
   const msg = e.message.replace(/^Line \d+: /, '');
-  const at = toks.findIndex((t) => t.line === e.line && t.col === e.col);
+  // the last token at that spot (an added token can share it)
+  let at = -1;
+  toks.forEach((t, i) => {
+    if (t.line === e.line && t.col === e.col) at = i;
+  });
 
   // missing ';' is reported at the token before the gap
   if (msg === "expected ';'" && at >= 0) {
@@ -164,6 +192,7 @@ export function fixError(e: CompileError, toks: Token[], fixes: Fix[]): Token[] 
       return toks.map((t) => (t.kind === 'ident' && t.value === name ? { ...t, value: fix } : t));
     }
     if (vars.has(name)) return null; // declared somewhere the code cannot see it: leave the error
+    if (BUILTIN_NAMES.includes(name) || funcs.has(name)) return null; // a function, not a variable
     fixes.push({ line: e.line, message: `declared missing variable: int ${name};` });
     const first = toks[0];
     const decl: Token[] = [
