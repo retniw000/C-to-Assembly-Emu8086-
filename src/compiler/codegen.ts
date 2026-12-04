@@ -226,7 +226,10 @@ export class Generator {
       let items = '?';
       if (topLevel && st.init) {
         const k = constValue(st.init);
-        if (k !== null) items = st.type === 'char' && st.init.kind === 'char' ? charLit(k) : String(k);
+        if (k !== null) {
+          if (st.type === 'char') checkChar(k, st.line);
+          items = st.type === 'char' && st.init.kind === 'char' ? charLit(k) : String(k);
+        }
       }
       this.dataLines.push({ name: asm, kind, items });
       if (items !== '?') return;
@@ -245,6 +248,7 @@ export class Generator {
       for (const v of st.initList) {
         const k = constValue(v);
         if (k === null) fail(v.line, 'array starting values must be plain numbers or characters');
+        if (st.type === 'char') checkChar(k, v.line);
         items.push(st.type === 'char' && v.kind === 'char' ? charLit(k) : String(k));
       }
       used = st.initList.length;
@@ -273,6 +277,10 @@ export class Generator {
 
   /** BX = byte offset of element `index` (does not touch AX when the index is simple). */
   private genIndexToBx(g: GlobalVar, index: Expr) {
+    if (index.kind === 'num' && (index.value < 0 || index.value >= g.size!)) {
+      const name = [...this.globals.entries()].find(([, v]) => v === g)?.[0] ?? g.asm;
+      fail(index.line, `index ${index.value} is outside ${name}[${g.size}] (use 0 to ${g.size! - 1})`);
+    }
     const s = this.simple(index);
     if (s !== null) this.emit(`mov bx, ${s}`);
     else {
@@ -537,7 +545,7 @@ export class Generator {
       case 'call':
         return this.genCall(e, true);
       default:
-        fail((e as Expr).line, `${(e as Expr).kind} is not supported yet`);
+        fail((e as Expr).line, `${(e as Expr).kind} is not supported`);
     }
   }
 
@@ -835,6 +843,10 @@ export function parseFormat(fmt: string, line: number, fn: 'printf' | 'scanf'): 
   }
   if (text) parts.push({ kind: 'text', text });
   return parts;
+}
+
+function checkChar(v: number, line: number) {
+  if (v < -128 || v > 255) fail(line, `${v} does not fit in a char (use -128 to 255)`);
 }
 
 function constValue(e: Expr): number | null {
