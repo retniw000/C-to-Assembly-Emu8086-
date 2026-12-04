@@ -53,6 +53,7 @@ export class Generator {
   private code: string[] = [];
   private labelCount = 0;
   private usesProgEnd = false;
+  private loops: { brk: string; cont: string; usedBrk: boolean; usedCont: boolean }[] = [];
 
   constructor(private program: Program) {}
 
@@ -148,9 +149,150 @@ export class Generator {
         return;
       case 'empty':
         return;
-      default:
-        fail(st.line, `${st.kind} is not supported yet`);
+      case 'if': {
+        const [elseL, endL] = this.newLabels('if_else', 'if_end');
+        this.genCond(st.cond, st.else ? elseL : endL);
+        this.genStmt(st.then);
+        if (st.else) {
+          this.emit(`jmp ${endL}`);
+          this.label(elseL);
+          this.genStmt(st.else);
+        }
+        this.label(endL);
+        return;
+      }
+      case 'while': {
+        const [top, end] = this.newLabels('while_top', 'while_end');
+        this.label(top);
+        this.genCond(st.cond, end);
+        this.inLoop(end, top, () => this.genStmt(st.body));
+        this.emit(`jmp ${top}`);
+        this.label(end);
+        return;
+      }
+      case 'for': {
+        if (st.init) this.genStmt(st.init);
+        const [top, next, end] = this.newLabels('for_top', 'for_next', 'for_end');
+        this.label(top);
+        if (st.cond) this.genCond(st.cond, end);
+        const loop = this.inLoop(end, next, () => this.genStmt(st.body));
+        if (loop.usedCont) this.label(next);
+        if (st.step) this.genExprStmt(st.step);
+        this.emit(`jmp ${top}`);
+        this.label(end);
+        return;
+      }
+      case 'doWhile': {
+        const [top, next, end] = this.newLabels('do_top', 'do_next', 'do_end');
+        this.label(top);
+        const loop = this.inLoop(end, next, () => this.genStmt(st.body));
+        if (loop.usedCont) this.label(next);
+        this.genJumpIfTrue(st.cond, top);
+        if (loop.usedBrk) this.label(end);
+        return;
+      }
+      case 'break':
+      case 'continue': {
+        const loop = this.loops[this.loops.length - 1];
+        if (!loop) fail(st.line, `'${st.kind}' can only be used inside a loop`);
+        if (st.kind === 'break') {
+          loop.usedBrk = true;
+          this.emit(`jmp ${loop.brk}`);
+        } else {
+          loop.usedCont = true;
+          this.emit(`jmp ${loop.cont}`);
+        }
+        return;
+      }
+      case 'return':
+        return this.genReturn(st);
     }
+  }
+
+  private inLoop(brk: string, cont: string, body: () => void) {
+    const loop = { brk, cont, usedBrk: false, usedCont: false };
+    this.loops.push(loop);
+    body();
+    this.loops.pop();
+    return loop;
+  }
+
+  private genReturn(st: Extract<Stmt, { kind: 'return' }>) {
+    if (st.value && st.value.kind !== 'num' && st.value.kind !== 'char') this.genExprStmt(st.value);
+    this.usesProgEnd = true;
+    this.emit('jmp prog_end');
+  }
+
+  // ---------- conditions ----------
+  private static JUMP_TRUE: Record<string, string> = { '==': 'je', '!=': 'jne', '<': 'jl', '<=': 'jle', '>': 'jg', '>=': 'jge' };
+  private static JUMP_FALSE: Record<string, string> = { '==': 'jne', '!=': 'je', '<': 'jge', '<=': 'jg', '>': 'jle', '>=': 'jl' };
+
+  private isCompare(e: Expr): e is Extract<Expr, { kind: 'binary' }> {
+    return e.kind === 'binary' && e.op in Generator.JUMP_TRUE;
+  }
+
+  /** Falls through when e is true, jumps to falseL when false. */
+  private genCond(e: Expr, falseL: string): void {
+    if (e.kind === 'num' || e.kind === 'char') {
+      if (e.value === 0) this.emit(`jmp ${falseL}`);
+      return;
+    }
+    if (this.isCompare(e)) {
+      this.emit(`cmp ax, ${this.genOperands(e.left, e.right)}`);
+      this.emit(`${Generator.JUMP_FALSE[e.op]} ${falseL}`);
+      return;
+    }
+    if (e.kind === 'logical' && e.op === '&&') {
+      this.genCond(e.left, falseL);
+      this.genCond(e.right, falseL);
+      return;
+    }
+    if (e.kind === 'logical' && e.op === '||') {
+      const [t] = this.newLabels('or_true');
+      this.genJumpIfTrue(e.left, t);
+      this.genCond(e.right, falseL);
+      this.label(t);
+      return;
+    }
+    if (e.kind === 'unary' && e.op === '!') {
+      this.genJumpIfTrue(e.arg, falseL);
+      return;
+    }
+    this.genExpr(e);
+    this.emit('cmp ax, 0');
+    this.emit(`je ${falseL}`);
+  }
+
+  /** Jumps to trueL when e is true, falls through when false. */
+  private genJumpIfTrue(e: Expr, trueL: string): void {
+    if (e.kind === 'num' || e.kind === 'char') {
+      if (e.value !== 0) this.emit(`jmp ${trueL}`);
+      return;
+    }
+    if (this.isCompare(e)) {
+      this.emit(`cmp ax, ${this.genOperands(e.left, e.right)}`);
+      this.emit(`${Generator.JUMP_TRUE[e.op]} ${trueL}`);
+      return;
+    }
+    if (e.kind === 'logical' && e.op === '||') {
+      this.genJumpIfTrue(e.left, trueL);
+      this.genJumpIfTrue(e.right, trueL);
+      return;
+    }
+    if (e.kind === 'logical' && e.op === '&&') {
+      const [f] = this.newLabels('and_false');
+      this.genCond(e.left, f);
+      this.genJumpIfTrue(e.right, trueL);
+      this.label(f);
+      return;
+    }
+    if (e.kind === 'unary' && e.op === '!') {
+      this.genCond(e.arg, trueL);
+      return;
+    }
+    this.genExpr(e);
+    this.emit('cmp ax, 0');
+    this.emit(`jne ${trueL}`);
   }
 
   private genExprStmt(e: Expr) {
@@ -237,8 +379,15 @@ export class Generator {
     }
   }
 
+  /** Comparisons and logic used as numbers: 1 for true, 0 for false. */
   private genBoolValue(e: Expr): void {
-    fail(e.line, 'comparisons are not supported yet');
+    const [t, end] = this.newLabels('cmp_true', 'cmp_end');
+    this.genJumpIfTrue(e, t);
+    this.emit('mov ax, 0');
+    this.emit(`jmp ${end}`);
+    this.label(t);
+    this.emit('mov ax, 1');
+    this.label(end);
   }
 
   private genAssign(e: Extract<Expr, { kind: 'assign' }>) {
