@@ -27,6 +27,8 @@ printf("Sum: %d\\n", sum);
 
   let source = $state(load('c2emu.source', STARTER));
   let template = $state<Template>(load('c2emu.template', 'com') === 'exe' ? 'exe' : 'com');
+  // emu8086.inc for input/output: much shorter output (on unless turned off)
+  let lib = $state(load('c2emu.lib', '1') === '1');
   let asm = $state('');
   let error = $state<{ line: number; message: string } | null>(null);
   let notice = $state('');
@@ -38,7 +40,7 @@ printf("Sum: %d\\n", sum);
 
   function convert() {
     clearTimeout(timer);
-    const res = compile(source, { template });
+    const res = compile(source, { template, lib });
     if (res.ok) {
       asm = res.asm;
       error = null;
@@ -67,6 +69,12 @@ printf("Sum: %d\\n", sum);
   function setTemplate(t: Template) {
     template = t;
     store('c2emu.template', t);
+    convert();
+  }
+
+  function toggleLib() {
+    lib = !lib;
+    store('c2emu.lib', lib ? '1' : '0');
     convert();
   }
 
@@ -148,6 +156,19 @@ printf("Sum: %d\\n", sum);
         EXE <span>.model small</span>
       </button>
     </div>
+
+    <button
+      class="lib"
+      class:on={lib}
+      role="switch"
+      aria-checked={lib}
+      onclick={toggleLib}
+      title={lib
+        ? "Short: input/output uses emu8086's built-in library (print, scan_num, print_num). Click for self-contained code."
+        : 'Self-contained: input/output written out with int 21h. Click for the short emu8086.inc version.'}
+    >
+      <span class="box" aria-hidden="true">{lib ? '✓' : ''}</span> emu8086.inc
+    </button>
 
     <div class="actions">
       <button class="quiet" onclick={open} title="Ctrl+O">Open .c</button>
@@ -243,6 +264,37 @@ printf("Sum: %d\\n", sum);
   }
   .template button.on {
     background: var(--gold);
+    color: var(--ceramic);
+  }
+
+  .lib {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    background: transparent;
+    border: 1px solid var(--ceramic-edge);
+    border-radius: 6px;
+    padding: 6px 12px;
+    cursor: pointer;
+    color: var(--silk-dim);
+    font: 400 12.5px var(--font-code);
+  }
+  .lib .box {
+    width: 14px;
+    height: 14px;
+    border: 1px solid var(--ceramic-edge);
+    border-radius: 3px;
+    display: grid;
+    place-items: center;
+    font: 700 11px/1 var(--font-ui);
+  }
+  .lib.on {
+    color: var(--gold);
+    border-color: var(--gold);
+  }
+  .lib.on .box {
+    background: var(--gold);
+    border-color: var(--gold);
     color: var(--ceramic);
   }
 

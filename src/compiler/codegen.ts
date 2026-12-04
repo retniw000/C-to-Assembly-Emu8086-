@@ -69,8 +69,13 @@ export class Generator {
   private loops: { brk: string; cont: string; usedBrk: boolean; usedCont: boolean }[] = [];
   private funcs = new Map<string, FuncInfo>();
   private fn: FuncCtx | null = null;
+  private libProcs = new Set<LibProc>();
 
-  constructor(private program: Program) {}
+  /** lib: use emu8086.inc (PRINT/PRINTN/PUTC macros, SCAN_NUM, PRINT_NUM, ...) instead of own helpers. */
+  constructor(
+    private program: Program,
+    private lib = false,
+  ) {}
 
   generate(): Parts {
     for (const f of this.program.functions) {
@@ -85,6 +90,8 @@ export class Generator {
       code: mainCode,
       procs: [...userProcs, ...HELPER_ORDER.filter((h) => this.helpers.has(h)).map(helperText)],
       usesProgEnd: this.usesProgEnd,
+      lib: this.lib,
+      defines: LIB_ORDER.filter((p) => this.libProcs.has(p)).flatMap((p) => LIB_DEFINES[p]),
     };
   }
 
@@ -685,9 +692,24 @@ export class Generator {
   }
 
   private printDl(dl: string) {
+    if (this.lib) {
+      this.emit(`putc ${dl}`);
+      return;
+    }
     this.emit(`mov dl, ${dl}`);
     this.emit('mov ah, 2');
     this.emit('int 21h');
+  }
+
+  private usePrintNum() {
+    if (this.lib) this.libProcs.add('print_num');
+    else this.helpers.add('print_num');
+  }
+
+  /** Moves to a new line after Enter: emu8086.inc input procs do not echo it. */
+  private libNewline() {
+    this.emit('putc 0Dh');
+    this.emit('putc 0Ah');
   }
 
   private genPutchar(e: Extract<Expr, { kind: 'call' }>) {
@@ -713,8 +735,13 @@ export class Generator {
   }
 
   private genPrintStr(g: GlobalVar) {
-    this.helpers.add('print_str');
     this.emit(`lea si, ${g.asm}`);
+    if (this.lib) {
+      this.libProcs.add('print_string');
+      this.emit('call print_string');
+      return;
+    }
+    this.helpers.add('print_str');
     this.emit('call print_str');
   }
 
@@ -722,6 +749,15 @@ export class Generator {
   private genReadStr(arg: Expr, stopAtSpace: boolean, line: number, limit?: number) {
     const g = this.charArray(arg, line);
     const max = Math.min(limit ?? g.size!, g.size!) - 1;
+    if (this.lib && !stopAtSpace) {
+      // GET_STRING: DX = buffer size including the closing 0
+      this.libProcs.add('get_string');
+      this.emit(`lea di, ${g.asm}`);
+      this.emit(`mov dx, ${max + 1}`);
+      this.emit('call get_string');
+      this.libNewline();
+      return;
+    }
     this.helpers.add('read_str');
     this.emit(`lea di, ${g.asm}`);
     this.emit(`mov cx, ${max}`);
@@ -745,7 +781,12 @@ export class Generator {
         fail(e.line, `scanf needs '&' before ${shown}, e.g. &${a.kind === 'var' ? a.name : 'x'}`);
       }
       const target = a.arg;
-      if (sp.spec === 'd') {
+      if (sp.spec === 'd' && this.lib) {
+        this.libProcs.add('scan_num');
+        this.emit('call scan_num');
+        this.libNewline();
+        this.emit('mov ax, cx');
+      } else if (sp.spec === 'd') {
         this.helpers.add('read_num');
         this.emit('call read_num');
       } else {
@@ -758,6 +799,12 @@ export class Generator {
 
   private printText(text: string) {
     if (text === '') return;
+    if (this.lib) return this.printTextLib(text);
+    this.printTextDos(text);
+  }
+
+  /** int 21h / 09h strings from the data section. */
+  private printTextDos(text: string) {
     // '$' ends an int 21h/09h string, so print it on its own
     const parts = text.split('$');
     parts.forEach((part, i) => {
@@ -771,6 +818,25 @@ export class Generator {
         this.emit('mov ah, 2');
         this.emit('int 21h');
       }
+    });
+  }
+
+  /** emu8086.inc: PRINT 'text' / PRINTN 'text' (adds a new line) / PUTC for a lone new line. */
+  private printTextLib(text: string) {
+    const lines = text.split('\n');
+    lines.forEach((part, i) => {
+      const newline = i < lines.length - 1;
+      if (part === '') {
+        if (newline) this.libNewline();
+        return;
+      }
+      const q = libQuote(part);
+      if (q === null) {
+        // characters a macro argument cannot carry: fall back to a db string
+        this.printTextDos(newline ? part + '\n' : part);
+        return;
+      }
+      this.emit(`${newline ? 'printn' : 'print'} ${q}`);
     });
   }
 
@@ -792,17 +858,15 @@ export class Generator {
       switch (s.spec) {
         case 'd':
           this.genExpr(v);
-          this.helpers.add('print_num');
+          this.usePrintNum();
           this.emit('call print_num');
           break;
         case 'c':
-          if (v.kind === 'char') this.emit(`mov dl, ${charLit(v.value)}`);
+          if (v.kind === 'char') this.printDl(charLit(v.value));
           else {
             this.genExpr(v);
-            this.emit('mov dl, al');
+            this.printDl('al');
           }
-          this.emit('mov ah, 2');
-          this.emit('int 21h');
           break;
         case 's':
           if (v.kind === 'str') this.printText(v.value);
@@ -844,6 +908,23 @@ export function parseFormat(fmt: string, line: number, fn: 'printf' | 'scanf'): 
   if (text) parts.push({ kind: 'text', text });
   return parts;
 }
+
+/** Quotes text for a PRINT/PRINTN argument, or null if it cannot be one. */
+function libQuote(text: string): string | null {
+  if (![...text].every((c) => c.charCodeAt(0) >= 32 && c.charCodeAt(0) < 127)) return null;
+  if (!text.includes("'")) return `'${text}'`;
+  if (!text.includes('"')) return `"${text}"`;
+  return null;
+}
+
+type LibProc = 'scan_num' | 'print_num' | 'print_string' | 'get_string';
+const LIB_ORDER: LibProc[] = ['scan_num', 'print_num', 'print_string', 'get_string'];
+const LIB_DEFINES: Record<LibProc, string[]> = {
+  scan_num: ['define_scan_num'],
+  print_num: ['define_print_num', 'define_print_num_uns'], // PRINT_NUM calls PRINT_NUM_UNS
+  print_string: ['define_print_string'],
+  get_string: ['define_get_string'],
+};
 
 function checkChar(v: number, line: number) {
   if (v < -128 || v > 255) fail(line, `${v} does not fit in a char (use -128 to 255)`);
