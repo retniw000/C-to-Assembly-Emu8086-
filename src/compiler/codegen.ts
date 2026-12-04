@@ -27,7 +27,7 @@ interface FuncCtx {
   usesRet: boolean;
 }
 
-const BUILTINS = new Set(['printf', 'scanf', 'putchar', 'getchar', 'puts', 'gets', 'fgets']);
+const BUILTINS = new Set(['printf', 'scanf', 'putchar', 'getchar', 'getch', 'getche', 'puts', 'gets', 'fgets']);
 
 function fail(line: number, msg: string): never {
   throw new CompileError(line, 1, msg);
@@ -101,7 +101,10 @@ export class Generator {
       this.live.add(r);
     }
     for (const st of this.program.body) this.genStmt(st, true);
-    const mainCode = this.code;
+    // return 0; at the very end of main: the program ends there anyway
+    while (this.code.length && this.code[this.code.length - 1].trim() === 'jmp prog_end') this.code.pop();
+    this.usesProgEnd = this.code.some((l) => /\bprog_end\b/.test(l));
+    const mainCode = peephole(this.code);
     const userProcs = [...this.funcs.values()].map((f) => this.genFunction(f));
     const procs = [...userProcs, ...HELPER_ORDER.filter((h) => this.helpers.has(h)).map(helperText)];
     const defines = LIB_ORDER.filter((p) => this.libProcs.has(p)).flatMap((p) => LIB_DEFINES[p]);
@@ -786,7 +789,7 @@ export class Generator {
   // ---------- calls ----------
   private genCall(e: Extract<Expr, { kind: 'call' }>, wantValue: boolean) {
     if (BUILTINS.has(e.name)) {
-      if (wantValue && e.name !== 'getchar') fail(e.line, `${e.name} cannot be used as a value`);
+      if (wantValue && !e.name.startsWith('getc')) fail(e.line, `${e.name} cannot be used as a value`);
       switch (e.name) {
         case 'printf':
           return this.genPrintf(e);
@@ -798,6 +801,13 @@ export class Generator {
           this.argCount(e, 0);
           this.helpers.add('read_char');
           this.saving(['dx'], () => this.emit('call read_char'));
+          return;
+        case 'getch': // conio.h: wait for a key, not shown
+        case 'getche': // conio.h: read a key and show it
+          this.argCount(e, 0);
+          this.emit(`mov ah, ${e.name === 'getch' ? 7 : 1}`);
+          this.emit('int 21h');
+          if (wantValue) this.emit('mov ah, 0');
           return;
         case 'puts':
           return this.genPuts(e);
@@ -1073,6 +1083,18 @@ export function parseFormat(fmt: string, line: number, fn: 'printf' | 'scanf'): 
   }
   if (text) parts.push({ kind: 'text', text });
   return parts;
+}
+
+/** Drops mov ax, X right after mov X, ax: AX already holds it. */
+function peephole(lines: string[]): string[] {
+  const out: string[] = [];
+  for (const l of lines) {
+    const m = l.trim().match(/^mov ax, (.+)$/);
+    const prev = out.length ? out[out.length - 1].trim() : '';
+    if (m && prev === `mov ${m[1]}, ax`) continue;
+    out.push(l);
+  }
+  return out;
 }
 
 /** 16-bit number in the 0008H style. */
