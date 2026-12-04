@@ -60,6 +60,7 @@ export function compile(source: string, opts: CompileOptions): CompileResult {
   if (opts.autofix) toks = fixTokens(toks, fixes);
 
   // parse and generate, repairing what each error points at
+  let lastError = '';
   for (let n = 0; ; n++) {
     try {
       let program = parse(toks);
@@ -72,8 +73,12 @@ export function compile(source: string, opts: CompileOptions): CompileResult {
       const all = [...fixes, ...gen.fixes].sort((a, b) => a.line - b.line);
       return { ok: true, asm, fixes: all, printed };
     } catch (e) {
+      // the same error again means the last repair did not help: stop
+      const key = e instanceof CompileError ? `${e.line}:${e.col}:${e.message}` : '';
+      const repeated = key === lastError;
+      lastError = key;
       const fixed: Token[] | null =
-        opts.autofix && n < MAX_FIXES && e instanceof CompileError ? fixError(e, toks, fixes) : null;
+        opts.autofix && !repeated && n < MAX_FIXES && e instanceof CompileError ? fixError(e, toks, fixes) : null;
       if (fixed === null) return failed(e);
       toks = fixed;
     }
