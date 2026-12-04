@@ -21,7 +21,7 @@ export function wrap(p: Parts, template: Template): string {
     out.push('org 100h');
     blank();
     if (p.data.length) {
-      out.push('jmp start');
+      out.push('    jmp start');
       blank();
       out.push(...p.data);
       blank();
