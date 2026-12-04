@@ -55,6 +55,26 @@ define_print_num_uns
 end
 ```
 
+## Auto-correct, Run panel and short code
+
+**Auto-correct.** Common C mistakes are fixed instead of stopping at an error, and each fix is listed under
+the assembly (click one to jump to its line): missing `;` `)` `]` `}` or closing `"`, misspelled calls
+(`prinft` → `printf`, `Printf`, `scan` → `scanf`), misspelled variables (`totl` → `total`), an undeclared
+variable (declared as `int`), `scanf("%d", x)` without `&`, `Int` → `int`, and `clrscr()` / `system("pause")`,
+which emu8086 does not need, are removed.
+
+**Self-check and Run panel.** Every conversion is run in a built-in 8086 emulator. The Run panel shows what
+the program prints, its final registers, and whether it finished, is waiting for a key, or loops forever.
+Type keyboard input in the **Input** box (a new line is Enter). If the short version (emu8086.inc /
+registers / folding) ever crashes or prints something different from the plain self-contained version, the
+plain version is shown instead and the status bar says why.
+
+**Always some output.** If your C code prints nothing, `printf` lines for its variables are added at the end
+(`c = 2`), so emu8086's screen shows the results.
+
+**Fewer instructions.** Constant parts are worked out ahead: `int c = 8 / 4;` becomes `mov cx, 0002H`, and
+`total = total + i` becomes `add si, dx`. Results match the 8086's 16-bit arithmetic.
+
 ## Registers
 
 With **registers** ticked (the default), variables are kept in CX, DX, SI and DI instead of memory, and numbers

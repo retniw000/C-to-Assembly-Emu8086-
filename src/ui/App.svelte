@@ -2,6 +2,8 @@
   import { compile, type Template } from '../compiler';
   import Editor from './Editor.svelte';
   import { openC, saveAsm } from './files';
+  import { convert as convertAndCheck, type RunInfo } from '../check';
+  import type { Fix } from '../compiler';
 
   const STARTER = `// Write C here. No main() needed.
 int a = 5;
@@ -33,6 +35,12 @@ printf("Sum: %d\\n", sum);
   let regs = $state(load('c2emu.regs', '1') === '1');
   let asm = $state('');
   let error = $state<{ line: number; message: string } | null>(null);
+  // auto-correct, self-check and Run panel
+  let fixes = $state<Fix[]>([]);
+  let printed = $state<string[]>([]);
+  let fallback = $state('');
+  let run = $state<RunInfo | null>(null);
+  let input = $state(load('c2emu.input', ''));
   let notice = $state('');
   let fileName = $state('program');
   let cEditor: Editor;
@@ -42,14 +50,29 @@ printf("Sum: %d\\n", sum);
 
   function convert() {
     clearTimeout(timer);
-    const res = compile(source, { template, lib, regs });
+    // the typed input uses a new line for Enter
+    const keys = input.replace(/\r?\n/g, '\r');
+    const out = convertAndCheck(source, { template, lib, regs, autofix: true, autoPrint: true, fold: true }, keys);
+    const res = out.result;
+    fixes = res.fixes;
     if (res.ok) {
       asm = res.asm;
       error = null;
+      printed = res.printed;
+      fallback = out.fallback ?? '';
+      run = out.run ?? null;
     } else {
       error = { line: res.error.line, message: res.error.message };
     }
   }
+
+  function onInput(e: Event) {
+    input = (e.target as HTMLTextAreaElement).value;
+    store('c2emu.input', input);
+    scheduleConvert();
+  }
+
+  const hex4 = (n: number) => n.toString(16).toUpperCase().padStart(4, '0') + 'H';
 
   function scheduleConvert() {
     clearTimeout(timer);
@@ -222,6 +245,49 @@ printf("Sum: %d\\n", sum);
       <div class="pane-body">
         <Editor value={asm} language="asm" label="Generated assembly" readonly />
       </div>
+
+      {#if fixes.length}
+        <div class="fixes" aria-label="Auto-corrected">
+          <span class="fixes-title">Auto-corrected</span>
+          {#each fixes as f, i (i)}
+            <button class="fix" onclick={() => cEditor.goToLine(f.line)} title="Go to line {f.line}">
+              <b>L{f.line}</b>
+              {f.message}
+            </button>
+          {/each}
+        </div>
+      {/if}
+
+      <div class="run" aria-label="Run">
+        <div class="run-head">
+          <span class="run-title">Run</span>
+          {#if run}
+            <span class="run-status {run.status}">{run.message}</span>
+          {/if}
+        </div>
+        <div class="run-body">
+          <pre class="screen" aria-label="Program output">{run?.screen ?? ''}</pre>
+          <div class="side">
+            <label class="input">
+              <span>Input</span>
+              <textarea
+                rows="2"
+                spellcheck="false"
+                placeholder="keys to type, e.g. 5 then a new line for Enter"
+                value={input}
+                oninput={onInput}
+              ></textarea>
+            </label>
+            {#if run}
+              <dl class="regs">
+                {#each ['ax', 'bx', 'cx', 'dx', 'si', 'di'] as const as r (r)}
+                  <div><dt>{r.toUpperCase()}</dt><dd>{hex4(run.regs[r])}</dd></div>
+                {/each}
+              </dl>
+            {/if}
+          </div>
+        </div>
+      </div>
     </section>
   </main>
 
@@ -233,6 +299,11 @@ printf("Sum: %d\\n", sum);
       <span class="hint">The assembly on the right is from your last working code.</span>
     {:else}
       <span class="ok">{asmLines} lines of assembly</span>
+      {#if fallback}
+        <span class="warn">Showing the plain version: {fallback}.</span>
+      {:else if printed.length}
+        <span class="hint-inline">Your code prints nothing, so {printed.join(', ')} {printed.length === 1 ? 'is' : 'are'} printed at the end.</span>
+      {/if}
       <span class="hint">{notice || 'Converts as you type. Ctrl+Enter converts now.'}</span>
     {/if}
   </footer>
@@ -366,6 +437,129 @@ printf("Sum: %d\\n", sum);
   .pane.stale {
     opacity: 0.45;
   }
+  .pane:has(.run) {
+    grid-template-rows: auto 1fr auto auto;
+  }
+
+  .fixes {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 16px;
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: thin;
+    border-top: 1px solid var(--ceramic-edge);
+  }
+  .fixes-title {
+    flex: none;
+    font: 500 12.5px var(--font-ui);
+    color: var(--gold);
+  }
+  .fix {
+    flex: none;
+    background: var(--ceramic-raised);
+    border: 1px solid var(--ceramic-edge);
+    border-radius: 4px;
+    padding: 2px 7px;
+    color: var(--silk);
+    font: 400 12px var(--font-code);
+    cursor: pointer;
+  }
+  .fix b {
+    color: var(--silk-dim);
+    font-weight: 400;
+    margin-right: 4px;
+  }
+  .fix:hover {
+    border-color: var(--gold);
+  }
+
+  .run {
+    border-top: 1px solid var(--ceramic-edge);
+    padding: 6px 16px 10px;
+  }
+  .run-head {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    margin-bottom: 6px;
+  }
+  .run-title {
+    font: 500 13px var(--font-ui);
+    color: var(--silk-dim);
+  }
+  .run-status {
+    font: 400 12.5px var(--font-ui);
+    color: var(--silk-dim);
+  }
+  .run-status.done {
+    color: #8fcf8a;
+  }
+  .run-status.input {
+    color: var(--gold);
+  }
+  .run-status.loop,
+  .run-status.error {
+    color: var(--fault);
+  }
+  .run-body {
+    display: grid;
+    grid-template-columns: 1fr 210px;
+    gap: 12px;
+  }
+  .screen {
+    margin: 0;
+    height: 132px;
+    overflow: auto;
+    padding: 8px 10px;
+    background: #000;
+    color: #c8c8c8;
+    border-radius: 4px;
+    font: 400 13px/1.35 var(--font-code);
+    white-space: pre-wrap;
+  }
+  .side {
+    display: grid;
+    gap: 8px;
+    align-content: start;
+  }
+  .input {
+    display: grid;
+    gap: 3px;
+    font: 500 12px var(--font-ui);
+    color: var(--silk-dim);
+  }
+  .input textarea {
+    resize: none;
+    background: var(--ceramic-raised);
+    color: var(--silk);
+    border: 1px solid var(--ceramic-edge);
+    border-radius: 4px;
+    padding: 4px 6px;
+    font: 400 12.5px var(--font-code);
+  }
+  .input textarea:focus {
+    outline: 1px solid var(--gold);
+  }
+  .regs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px 8px;
+    margin: 0;
+    font: 400 12px var(--font-code);
+  }
+  .regs div {
+    display: flex;
+    gap: 5px;
+  }
+  .regs dt {
+    color: var(--silk-dim);
+  }
+  .regs dd {
+    margin: 0;
+    color: var(--silk);
+  }
 
   .pane-title {
     margin: 0;
@@ -417,6 +611,12 @@ printf("Sum: %d\\n", sum);
   }
   .ok {
     color: var(--silk);
+  }
+  .warn {
+    color: var(--gold);
+  }
+  .hint-inline {
+    color: var(--silk-dim);
   }
   .hint {
     margin-left: auto;
