@@ -57,8 +57,9 @@ no setup, works offline.
 - **Functions:** `int`/`char`/`void` functions with `int`/`char` parameters and locals; recursion supported; return value in `AX`.
 - **I/O:**
   - `printf` with `%d`, `%c`, `%s` (char array, null-terminated), `\n`, `\t`, `%%`.
-  - `scanf` with `%d`, `%c`, `%s` (into char array); `&` on the argument is accepted and ignored.
-  - Also accept `putchar(c)` and `getchar()`.
+  - `scanf` with `%d`, `%c`, `%s` (into char array, stops at the first space like C); `&` on the argument is accepted and ignored.
+  - **Full-line string input (spaces allowed):** `gets(s)`, `fgets(s, n, stdin)`, and `scanf("%[^\n]", s)` read everything up to Enter. Input never overflows the array: extra characters are not stored.
+  - Also accept `putchar(c)`, `getchar()`, and `puts(s)` (prints the string, then a new line).
 - **Program shape:** top-level statements are the program body. Function definitions may appear anywhere. If Marcus writes `int main()` / `void main()`, its body is used as the program body. `#include` lines are accepted and ignored. Single-line `//` and block `/* */` comments are ignored.
 - **Anything else** → error: `Line N: <feature> is not supported`.
 
