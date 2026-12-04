@@ -526,9 +526,8 @@ export class Generator {
           return this.genPutchar(e);
         case 'getchar':
           this.argCount(e, 0);
-          this.emit('mov ah, 1');
-          this.emit('int 21h');
-          this.emit('mov ah, 0');
+          this.helpers.add('read_char');
+          this.emit('call read_char');
           return;
         case 'puts':
           return this.genPuts(e);
@@ -624,9 +623,8 @@ export class Generator {
         this.helpers.add('read_num');
         this.emit('call read_num');
       } else {
-        this.emit('mov ah, 1');
-        this.emit('int 21h');
-        this.emit('mov ah, 0');
+        this.helpers.add('read_char');
+        this.emit('call read_char');
       }
       this.storeAx(target);
     });

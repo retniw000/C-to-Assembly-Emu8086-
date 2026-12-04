@@ -60,6 +60,11 @@ describe.each(TEMPLATES)('input (%s)', (t) => {
     expect(run('char c; c = getchar(); putchar(c); putchar(c + 1);', 'a', t)).toBe('aab');
   });
 
+  test("getchar returns '\\n' for Enter, like C", () => {
+    const c = "char c; int n = 0; while ((c = getchar()) != '\\n') n++; printf(\"%d\", n);";
+    expect(run(c, 'abc\r', t)).toBe('abc\r\n3');
+  });
+
   test('gets reads a full line with spaces', () => {
     const c = 'char n[30]; gets(n); printf("Hi %s", n);';
     expect(run(c, 'Juan Dela Cruz\r', t)).toBe('Juan Dela Cruz\r\nHi Juan Dela Cruz');
