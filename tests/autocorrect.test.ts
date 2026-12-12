@@ -59,6 +59,24 @@ Int main() {
     expect(output('Printf("a"); pritnf("b"); print("c"); putcahr(\'d\');')).toBe('abcd');
   });
 
+  test('calls written without brackets get them', () => {
+    const c = 'int a = 4, b = 6, c;\nc = a - b;\nprintf "%d", c\nputs "done"\nputchar 65;';
+    expect(messages(c)).toEqual([
+      'L3 added brackets: printf(...)',
+      "L3 added missing ';'",
+      'L4 added brackets: puts(...)',
+      "L4 added missing ';'",
+      'L5 added brackets: putchar(...)',
+    ]);
+    expect(output(c)).toBe('-2done\r\nA');
+  });
+
+  test('a function name is never declared as a variable', () => {
+    const r = ok('int c = 5;\n putchar c');
+    expect(r.fixes.map((f) => f.message)).not.toContain('declared missing variable: int putchar;');
+    expect(r.printed).toEqual([]);
+  });
+
   test('a variable that was never declared becomes an int', () => {
     const r = ok('x = 4; printf("%d", x * 2);');
     expect(r.fixes.map((f) => f.message)).toEqual(['declared missing variable: int x;']);
